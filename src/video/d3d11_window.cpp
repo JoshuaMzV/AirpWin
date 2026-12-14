@@ -183,6 +183,11 @@ struct D3D11Window::Impl {
     std::string airplay_name = "AirpWin";
     std::string lan_ip = "0.0.0.0";
     std::string connected_device;
+    std::string np_title;
+    std::string np_artist;
+    int np_pos_sec = 0;
+    int np_dur_sec = 0;
+    std::chrono::steady_clock::time_point np_sync_time{};
     std::function<void(bool)> mute_cb;
     std::chrono::steady_clock::time_point hud_until{};
 
@@ -192,7 +197,23 @@ struct D3D11Window::Impl {
     std::chrono::steady_clock::time_point onboarding_anim_start{};
     D2D1_RECT_F onboarding_btn_rc{0, 0, 0, 0};
     D2D1_RECT_F update_btn_rc{0, 0, 0, 0};
+    D2D1_RECT_F console_btn_rc{0, 0, 0, 0};
     std::atomic<bool> updating_in_progress{false};
+
+    static void toggle_console_window() {
+        HWND con = GetConsoleWindow();
+        if (!con) {
+            if (AllocConsole()) {
+                FILE* f1 = nullptr;
+                FILE* f2 = nullptr;
+                freopen_s(&f1, "CONOUT$", "w", stdout);
+                freopen_s(&f2, "CONOUT$", "w", stderr);
+                SetConsoleOutputCP(CP_UTF8);
+            }
+        } else {
+            ShowWindow(con, IsWindowVisible(con) ? SW_HIDE : SW_SHOW);
+        }
+    }
 
     static std::wstring get_config_path() {
         PWSTR appdata = nullptr;
@@ -354,10 +375,8 @@ struct D3D11Window::Impl {
             ID_TRAY_FULLSCREEN, L"Pantalla completa (F11)");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         HWND con = GetConsoleWindow();
-        if (con) {
-            AppendMenuW(menu, MF_STRING | (IsWindowVisible(con) ? MF_CHECKED : 0),
-                ID_TRAY_CONSOLE, L"Consola de logs");
-        }
+        AppendMenuW(menu, MF_STRING | ((con && IsWindowVisible(con)) ? MF_CHECKED : 0),
+            ID_TRAY_CONSOLE, L"Consola de logs");
         AppendMenuW(menu, MF_STRING, ID_TRAY_UPDATE, L"Buscar actualizaciones");
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Salir");
 
@@ -426,6 +445,11 @@ struct D3D11Window::Impl {
                     PostMessageW(h, WM_COMMAND, ID_TRAY_UPDATE, 0);
                     return 0;
                 }
+                const auto& cr = self->console_btn_rc;
+                if (mx >= cr.left && mx <= cr.right && my >= cr.top && my <= cr.bottom) {
+                    PostMessageW(h, WM_COMMAND, ID_TRAY_CONSOLE, 0);
+                    return 0;
+                }
             }
             break;
         case WM_LBUTTONDBLCLK:
@@ -486,9 +510,7 @@ struct D3D11Window::Impl {
                     self->toggle_fullscreen();
                     return 0;
                 case ID_TRAY_CONSOLE:
-                    if (HWND con = GetConsoleWindow()) {
-                        ShowWindow(con, IsWindowVisible(con) ? SW_HIDE : SW_SHOW);
-                    }
+                    Impl::toggle_console_window();
                     return 0;
                 case ID_TRAY_UPDATE:
                     if (self->updating_in_progress.exchange(true)) return 0;
@@ -870,11 +892,19 @@ struct D3D11Window::Impl {
         const float h = static_cast<float>(client_h);
         if (w <= 0.0f || h <= 0.0f) return;
 
-        std::string name, ip;
+        std::string name, ip, dev_name, song_title, song_artist;
+        int pos_s = 0, dur_s = 0;
+        std::chrono::steady_clock::time_point sync_tp{};
         {
             std::lock_guard<std::mutex> lk(ui_mutex);
             name = airplay_name;
             ip = lan_ip;
+            dev_name = connected_device;
+            song_title = np_title;
+            song_artist = np_artist;
+            pos_s = np_pos_sec;
+            dur_s = np_dur_sec;
+            sync_tp = np_sync_time;
         }
 
         d2d_ctx->SetTarget(d2d_target);
@@ -898,6 +928,57 @@ struct D3D11Window::Impl {
             bg_brush->Release();
         } else {
             d2d_ctx->Clear(D2D1::ColorF(0x0B0F1A, 1.0f));
+        }
+
+        if (!dev_name.empty() && !onboarding_active) {
+            onboarding_btn_rc = D2D1::RectF(0, 0, 0, 0);
+            update_btn_rc = D2D1::RectF(0, 0, 0, 0);
+            console_btn_rc = D2D1::RectF(0, 0, 0, 0);
+
+            ID2D1SolidColorBrush* accent = nullptr;
+            ID2D1SolidColorBrush* text_main = nullptr;
+            ID2D1SolidColorBrush* text_sub = nullptr;
+            ID2D1SolidColorBrush* track_bg = nullptr;
+            d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x38BDF8, 1.0f), &accent);
+            d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &text_main);
+            d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 1.0f), &text_sub);
+            d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x2D3E63, 1.0f), &track_bg);
+
+            const std::wstring wtitle = !song_title.empty()
+                ? net::utf8_to_wide(song_artist.empty() ? song_title : std::format("{} — {}", song_title, song_artist))
+                : net::utf8_to_wide(std::format("Audio activo · {}", dev_name));
+            if (fmt_sub && text_main) {
+                fmt_sub->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                d2d_ctx->DrawTextW(wtitle.c_str(), static_cast<UINT32>(wtitle.size()), fmt_sub,
+                    D2D1::RectF(16.0f, 16.0f, w - 16.0f, 44.0f), text_main);
+            }
+
+            if (dur_s > 0 && sync_tp.time_since_epoch().count() > 0) {
+                const int elapsed_s = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - sync_tp).count());
+                const int cur_s = (std::min)(dur_s, (std::max)(0, pos_s + elapsed_s));
+                const float bar_x = 24.0f;
+                const float bar_w = w - 48.0f;
+                const float bar_y = 54.0f;
+                const float frac = static_cast<float>(cur_s) / static_cast<float>(dur_s);
+                if (track_bg) d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bar_x, bar_y, bar_x + bar_w, bar_y + 5.0f), 2.5f, 2.5f), track_bg);
+                if (accent && frac > 0.0f) d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bar_x, bar_y, bar_x + bar_w * frac, bar_y + 5.0f), 2.5f, 2.5f), accent);
+                if (fmt_badge && text_sub) {
+                    const std::wstring wtime = net::utf8_to_wide(std::format("{}:{:02d} / {}:{:02d}",
+                        cur_s / 60, cur_s % 60, dur_s / 60, dur_s % 60));
+                    d2d_ctx->DrawTextW(wtime.c_str(), static_cast<UINT32>(wtime.size()), fmt_badge,
+                        D2D1::RectF(24.0f, 68.0f, w - 24.0f, 94.0f), text_sub);
+                }
+            }
+
+            safe_release(track_bg);
+            safe_release(text_sub);
+            safe_release(text_main);
+            safe_release(accent);
+            d2d_ctx->EndDraw();
+            d2d_ctx->SetTarget(nullptr);
+            swap_chain->Present(1, 0);
+            return;
         }
 
         // Center glass card
@@ -1009,9 +1090,19 @@ struct D3D11Window::Impl {
             }
 
             // Status pill with green dot
-            const float pw = (std::min)(340.0f, cw - 48.0f);
+            std::string dev_name, song_title, song_artist;
+            int pos_s = 0, dur_s = 0;
+            {
+                std::lock_guard<std::mutex> lk(ui_mutex);
+                dev_name = connected_device;
+                song_title = np_title;
+                song_artist = np_artist;
+                pos_s = np_pos_sec;
+                dur_s = np_dur_sec;
+            }
+            const float pw = (std::min)(360.0f, cw - 40.0f);
             const float px = (w - pw) * 0.5f;
-            const float py = cy + 168.0f;
+            const float py = cy + 162.0f;
             D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(D2D1::RectF(px, py, px + pw, py + 38.0f), 19.0f, 19.0f);
             if (pill_bg) d2d_ctx->FillRoundedRectangle(pill, pill_bg);
             if (card_border) d2d_ctx->DrawRoundedRectangle(pill, card_border, 1.0f);
@@ -1019,24 +1110,54 @@ struct D3D11Window::Impl {
                 d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px + 22.0f, py + 19.0f), 5.0f, 5.0f), green_dot);
             }
             if (fmt_badge && text_main) {
-                const std::wstring wb = net::utf8_to_wide(std::format("Esperando dispositivo  ·  {}", ip));
+                std::wstring wb;
+                if (!song_title.empty()) {
+                    wb = net::utf8_to_wide(song_artist.empty()
+                        ? song_title
+                        : std::format("{} — {}", song_title, song_artist));
+                } else if (!dev_name.empty()) {
+                    wb = net::utf8_to_wide(std::format("Audio activo: {}", dev_name));
+                } else {
+                    wb = net::utf8_to_wide(std::format("Esperando dispositivo  ·  {}", ip));
+                }
                 d2d_ctx->DrawTextW(wb.c_str(), static_cast<UINT32>(wb.size()), fmt_badge,
-                    D2D1::RectF(px + 26.0f, py + 9.0f, px + pw - 10.0f, py + 32.0f), text_main);
+                    D2D1::RectF(px + 34.0f, py + 9.0f, px + pw - 12.0f, py + 32.0f), text_main);
             }
 
-            // Instructions inside card
-            if (fmt_badge && text_sub) {
-                const std::wstring wh = L"Abre Duplicar Pantalla en tu iPhone, iPad o Mac";
+            // Progress bar when playing audio with duration
+            if (dur_s > 0 && pill_bg && accent && fmt_badge && text_sub) {
+                const float bar_w = pw - 24.0f;
+                const float bar_x = px + 12.0f;
+                const float bar_y = cy + 212.0f;
+                const float frac = (std::min)(1.0f, (std::max)(0.0f, static_cast<float>(pos_s) / static_cast<float>(dur_s)));
+                d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bar_x, bar_y, bar_x + bar_w, bar_y + 5.0f), 2.5f, 2.5f), card_border);
+                if (frac > 0.0f) {
+                    d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(bar_x, bar_y, bar_x + bar_w * frac, bar_y + 5.0f), 2.5f, 2.5f), accent);
+                }
+                const std::wstring wtime = net::utf8_to_wide(std::format("{}:{:02d} / {}:{:02d}",
+                    pos_s / 60, pos_s % 60, dur_s / 60, dur_s % 60));
+                d2d_ctx->DrawTextW(wtime.c_str(), static_cast<UINT32>(wtime.size()), fmt_badge,
+                    D2D1::RectF(cx + 20.0f, cy + 224.0f, cx + cw - 20.0f, cy + 250.0f), text_sub);
+            } else if (fmt_badge && text_sub) {
+                const std::wstring wh = dev_name.empty()
+                    ? L"Abre Duplicar Pantalla o Audio AirPlay en tu iPhone, iPad o Mac"
+                    : L"Reproduciendo solo audio · Puedes minimizar a la bandeja (X)";
                 d2d_ctx->DrawTextW(wh.c_str(), static_cast<UINT32>(wh.size()), fmt_badge,
                     D2D1::RectF(cx + 20.0f, cy + 222.0f, cx + cw - 20.0f, cy + 250.0f), text_sub);
             }
         }
 
-        // Bottom shortcuts bar + Update button
+        // Bottom shortcuts bar + Console & Update buttons
         if (fmt_badge && text_sub) {
             const std::wstring wkeys = L"F11 Pantalla completa   ·   Ctrl+T Fijar arriba   ·   M Silenciar";
             d2d_ctx->DrawTextW(wkeys.c_str(), static_cast<UINT32>(wkeys.size()), fmt_badge,
-                D2D1::RectF(20.0f, h - 38.0f, w - 180.0f, h - 12.0f), text_sub);
+                D2D1::RectF(20.0f, h - 38.0f, w - 300.0f, h - 12.0f), text_sub);
+
+            console_btn_rc = D2D1::RectF(w - 285.0f, h - 42.0f, w - 178.0f, h - 12.0f);
+            if (pill_bg) d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(console_btn_rc, 12.0f, 12.0f), pill_bg);
+            if (card_border) d2d_ctx->DrawRoundedRectangle(D2D1::RoundedRect(console_btn_rc, 12.0f, 12.0f), card_border, 1.0f);
+            d2d_ctx->DrawTextW(L"Consola", 7, fmt_badge,
+                D2D1::RectF(console_btn_rc.left, console_btn_rc.top + 6.0f, console_btn_rc.right, console_btn_rc.bottom), text_sub);
 
             update_btn_rc = D2D1::RectF(w - 170.0f, h - 42.0f, w - 18.0f, h - 12.0f);
             if (pill_bg) d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(update_btn_rc, 12.0f, 12.0f), pill_bg);
@@ -1320,7 +1441,11 @@ bool D3D11Window::start(const std::string& title) {
                 if (impl_->render_if_needed()) {
                     rendered_frames_.fetch_add(1, std::memory_order_relaxed);
                 } else {
-                    MsgWaitForMultipleObjects(1, &impl_->frame_event, FALSE, 16, QS_ALLINPUT);
+                    const DWORD wait_ms = (!impl_->has_video_frame.load() && impl_->np_dur_sec > 0) ? 500 : 16;
+                    const DWORD wr = MsgWaitForMultipleObjects(1, &impl_->frame_event, FALSE, wait_ms, QS_ALLINPUT);
+                    if (wr == WAIT_TIMEOUT && !impl_->has_video_frame.load() && impl_->np_dur_sec > 0) {
+                        impl_->standby_dirty.store(true);
+                    }
                 }
             }
         }
@@ -1431,18 +1556,72 @@ void D3D11Window::set_connected_device(const std::string& device_name) {
     {
         std::lock_guard<std::mutex> lk(impl_->ui_mutex);
         impl_->connected_device = device_name;
+        if (device_name.empty()) {
+            impl_->np_title.clear();
+            impl_->np_artist.clear();
+            impl_->np_pos_sec = 0;
+            impl_->np_dur_sec = 0;
+        }
     }
     if (device_name.empty()) {
         impl_->has_video_frame.store(false);
         impl_->standby_dirty.store(true);
         set_title("AirpWin");
         impl_->update_tray_tip(L"AirpWin — Listo");
+        if (impl_->hwnd && !impl_->fullscreen.load()) {
+            MONITORINFO mi{sizeof(mi)};
+            RECT rc{0, 0, 960, 540};
+            DWORD style = static_cast<DWORD>(GetWindowLongW(impl_->hwnd, GWL_STYLE));
+            AdjustWindowRect(&rc, style, FALSE);
+            const int ww = rc.right - rc.left;
+            const int wh = rc.bottom - rc.top;
+            if (GetMonitorInfoW(MonitorFromWindow(impl_->hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                const int cx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - ww) / 2;
+                const int cy = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - wh) / 2;
+                SetWindowPos(impl_->hwnd, nullptr, cx, cy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                SetWindowPos(impl_->hwnd, nullptr, 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
     } else {
+        impl_->standby_dirty.store(true);
         set_title(std::format("AirpWin — {}", device_name));
         impl_->update_tray_tip(net::utf8_to_wide(std::format("AirpWin — {}", device_name)));
         impl_->show_hud(2800);
+        if (impl_->hwnd && !impl_->has_video_frame.load() && !impl_->fullscreen.load()) {
+            MONITORINFO mi{sizeof(mi)};
+            if (GetMonitorInfoW(MonitorFromWindow(impl_->hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                RECT rc{0, 0, 360, 108};
+                DWORD style = static_cast<DWORD>(GetWindowLongW(impl_->hwnd, GWL_STYLE));
+                AdjustWindowRect(&rc, style, FALSE);
+                const int ww = rc.right - rc.left;
+                const int wh = rc.bottom - rc.top;
+                const int x = mi.rcWork.right - ww - 16;
+                const int y = mi.rcWork.bottom - wh - 16;
+                SetWindowPos(impl_->hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
     }
     if (impl_->frame_event) SetEvent(impl_->frame_event);
+}
+
+void D3D11Window::set_now_playing(const std::string& title, const std::string& artist, int pos_sec, int dur_sec) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->ui_mutex);
+        if (!title.empty() && title != impl_->np_title) { impl_->np_title = title; changed = true; }
+        if (!artist.empty() && artist != impl_->np_artist) { impl_->np_artist = artist; changed = true; }
+        if (dur_sec > 0 && (pos_sec != impl_->np_pos_sec || dur_sec != impl_->np_dur_sec)) {
+            impl_->np_pos_sec = pos_sec;
+            impl_->np_dur_sec = dur_sec;
+            impl_->np_sync_time = std::chrono::steady_clock::now();
+            changed = true;
+        }
+    }
+    if (changed) {
+        impl_->standby_dirty.store(true);
+        if (impl_->frame_event) SetEvent(impl_->frame_event);
+    }
 }
 
 void D3D11Window::set_mute_callback(std::function<void(bool)> cb) {

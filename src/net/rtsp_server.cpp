@@ -506,6 +506,7 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                             plist_dict_set_item(so, "controlPort", plist_new_uint(cport));
                             log::write(log::Level::Info, "AUDIO",
                                        std::format("Audio UDP ports ready: data={} control={} ct={}", aport, cport, audio_ct));
+                            window_.set_connected_device(peer_ip);
                             if (as != INVALID_SOCKET && has_session_ekey && has_session_eiv) {
                                 // Clean up any previous audio stream thread before spawning the new one.
                                 if (!audio_threads.empty()) {
@@ -650,6 +651,42 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                     audio_volume_db.store(new_vol);
                     log::write(log::Level::Info, "AUDIO", std::format("Volume updated: {:.2f} dB", new_vol));
                 } catch (...) {}
+            } else if (const auto ppos = body_str.find("progress:"); ppos != std::string::npos) {
+                try {
+                    const std::string pstr = trim(body_str.substr(ppos + 9));
+                    const auto s1 = pstr.find('/');
+                    const auto s2 = (s1 != std::string::npos) ? pstr.find('/', s1 + 1) : std::string::npos;
+                    if (s1 != std::string::npos && s2 != std::string::npos) {
+                        const uint64_t t_start = std::stoull(pstr.substr(0, s1));
+                        const uint64_t t_curr  = std::stoull(pstr.substr(s1 + 1, s2 - s1 - 1));
+                        const uint64_t t_end   = std::stoull(pstr.substr(s2 + 1));
+                        if (t_end > t_start) {
+                            const int dur_s = static_cast<int>((t_end - t_start) / 44100);
+                            const int pos_s = (t_curr >= t_start) ? static_cast<int>((t_curr - t_start) / 44100) : 0;
+                            window_.set_now_playing("", "", pos_s, dur_s);
+                        }
+                    }
+                } catch (...) {}
+            } else if (req.body.size() > 8) {
+                auto read_dmap_tag = [&](const char* tag) -> std::string {
+                    for (size_t i = 0; i + 8 <= req.body.size(); ++i) {
+                        if (std::memcmp(&req.body[i], tag, 4) == 0) {
+                            const uint32_t len = (static_cast<uint32_t>(req.body[i + 4]) << 24) |
+                                                 (static_cast<uint32_t>(req.body[i + 5]) << 16) |
+                                                 (static_cast<uint32_t>(req.body[i + 6]) << 8) |
+                                                 static_cast<uint32_t>(req.body[i + 7]);
+                            if (len > 0 && i + 8 + len <= req.body.size()) {
+                                return std::string(reinterpret_cast<const char*>(&req.body[i + 8]), len);
+                            }
+                        }
+                    }
+                    return {};
+                };
+                const std::string title = read_dmap_tag("minm");
+                const std::string artist = read_dmap_tag("asar");
+                if (!title.empty() || !artist.empty()) {
+                    window_.set_now_playing(title, artist, 0, 0);
+                }
             }
             resp = build_response(proto, 200, "OK", cseq, "", "");
             log::write(log::Level::Info, "RSP", "200 OK (SET_PARAMETER)");
@@ -696,6 +733,7 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
         if (t.joinable()) t.join();
     }
     closesocket(sock);
+    window_.set_connected_device("");
     log::write(log::Level::Net, "CONN", std::format("Client disconnected {}:{}", peer_ip, peer_port));
 }
 

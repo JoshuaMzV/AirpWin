@@ -46,6 +46,7 @@ public:
     // UI / Tray / HUD integration
     void set_device_info(const std::string& airplay_name, const std::string& lan_ip);
     void set_connected_device(const std::string& device_name);
+    void set_now_playing(const std::string& title, const std::string& artist, int pos_sec, int dur_sec);
     void set_mute_callback(std::function<void(bool)> cb);
     void set_console_visible(bool visible);
     void toggle_always_on_top();

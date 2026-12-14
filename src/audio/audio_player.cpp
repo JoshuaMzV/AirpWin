@@ -245,6 +245,25 @@ void run_audio_session(
         dec->extradata_size = sizeof(lc_asc);
         dec->sample_rate = kSampleRate;
         av_channel_layout_default(&dec->ch_layout, kChannels);
+    } else if (codec_type == 2) {
+        // ALAC 44.1 kHz 16-bit stereo, 352 samples/frame (standard AirPlay RAOP ALAC)
+        static const uint8_t alac_ext[36] = {
+            0x00, 0x00, 0x00, 0x24, 'a', 'l', 'a', 'c', 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x60, // frameLength = 352
+            0x00,                   // compatibleVersion = 0
+            0x10,                   // bitDepth = 16
+            0x28, 0x0A, 0x0E,       // pb=40, mb=10, kb=14
+            0x02,                   // numChannels = 2
+            0x00, 0xFF,             // maxRun = 255
+            0x00, 0x00, 0x00, 0x00, // maxFrameBytes = 0
+            0x00, 0x00, 0x00, 0x00, // avgBitRate = 0
+            0x00, 0x00, 0xAC, 0x44  // sampleRate = 44100
+        };
+        dec->extradata = static_cast<uint8_t*>(av_mallocz(sizeof(alac_ext) + AV_INPUT_BUFFER_PADDING_SIZE));
+        std::memcpy(dec->extradata, alac_ext, sizeof(alac_ext));
+        dec->extradata_size = sizeof(alac_ext);
+        dec->sample_rate = kSampleRate;
+        av_channel_layout_default(&dec->ch_layout, kChannels);
     } else {
         dec->sample_rate = kSampleRate;
         av_channel_layout_default(&dec->ch_layout, kChannels);
@@ -259,9 +278,9 @@ void run_audio_session(
     log::write(log::Level::Info, "AUDIO",
                std::format("Audio decoder ready (ct={}, codec={})", codec_type, codec->name));
 
-    // ~300 ms PCM ring buffer for rock-solid jitter absorption.
-    constexpr size_t kRingFrames = (kSampleRate * 300) / 1000;
-    constexpr size_t kPrebufferFrames = (kSampleRate * 80) / 1000; // Wait 80 ms before starting output
+    // ~600 ms PCM ring buffer for rock-solid jitter absorption (especially ALAC bursts).
+    constexpr size_t kRingFrames = (kSampleRate * 600) / 1000;
+    constexpr size_t kPrebufferFrames = (kSampleRate * 120) / 1000; // Wait 120 ms before starting output
     PcmRingBuffer ring(kRingFrames, kChannels);
 
     std::atomic<bool> render_stop{false};
