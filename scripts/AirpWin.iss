@@ -1,5 +1,5 @@
 #define MyAppName "AirpWin"
-#define MyAppVersion "0.8.1"
+#define MyAppVersion "0.9.1"
 #define MyAppPublisher "AirpWin"
 #define MyAppExeName "AirpWin.exe"
 
@@ -17,6 +17,7 @@ OutputBaseFilename=AirpWin-Setup
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
+CloseApplications=force
 SetupIconFile=..\src\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
@@ -40,3 +41,13 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function InitializeSetup(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill.exe', '/F /IM AirpWin.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+  Result := True;
+end;

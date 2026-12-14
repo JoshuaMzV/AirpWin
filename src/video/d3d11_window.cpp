@@ -192,6 +192,7 @@ struct D3D11Window::Impl {
     std::chrono::steady_clock::time_point onboarding_anim_start{};
     D2D1_RECT_F onboarding_btn_rc{0, 0, 0, 0};
     D2D1_RECT_F update_btn_rc{0, 0, 0, 0};
+    std::atomic<bool> updating_in_progress{false};
 
     static std::wstring get_config_path() {
         PWSTR appdata = nullptr;
@@ -490,15 +491,25 @@ struct D3D11Window::Impl {
                     }
                     return 0;
                 case ID_TRAY_UPDATE:
-                    std::thread([hwnd_copy = h]() {
-                        const auto info = core::check_github_release("joshuamzv/AirpWin", "0.8.1");
+                    if (self->updating_in_progress.exchange(true)) return 0;
+                    self->standby_dirty.store(true);
+                    if (self->frame_event) SetEvent(self->frame_event);
+                    std::thread([self, hwnd_copy = h]() {
+                        const auto info = core::check_github_release("JoshuaMzV/AirpWin", "0.9.1");
+                        auto reset_btn = [&]() {
+                            self->updating_in_progress.store(false);
+                            self->standby_dirty.store(true);
+                            if (self->frame_event) SetEvent(self->frame_event);
+                        };
                         if (!info.error.empty()) {
+                            reset_btn();
                             MessageBoxW(hwnd_copy, net::utf8_to_wide(info.error).c_str(),
                                         L"AirpWin — Actualizaciones", MB_OK | MB_ICONINFORMATION);
                             return;
                         }
                         if (!info.available) {
-                            MessageBoxW(hwnd_copy, L"Ya tienes la última versión de AirpWin (v0.8.1).",
+                            reset_btn();
+                            MessageBoxW(hwnd_copy, L"Ya tienes la última versión de AirpWin (v0.9.1).",
                                         L"AirpWin — Actualizaciones", MB_OK | MB_ICONINFORMATION);
                             return;
                         }
@@ -507,18 +518,25 @@ struct D3D11Window::Impl {
                         if (MessageBoxW(hwnd_copy, msg.c_str(), L"AirpWin — Actualización disponible",
                                         MB_YESNO | MB_ICONQUESTION) == IDYES) {
                             if (info.download_url.empty()) {
+                                reset_btn();
                                 MessageBoxW(hwnd_copy, L"No se encontró AirpWin-Setup.exe en el release.",
                                             L"AirpWin — Error", MB_OK | MB_ICONWARNING);
                                 return;
                             }
                             const std::wstring setup_path = core::download_file_to_temp(info.download_url, L"AirpWin-Setup.exe");
                             if (setup_path.empty()) {
+                                reset_btn();
                                 MessageBoxW(hwnd_copy, L"Error al descargar la actualización.",
                                             L"AirpWin — Error", MB_OK | MB_ICONERROR);
                                 return;
                             }
-                            ShellExecuteW(nullptr, L"open", setup_path.c_str(), L"/SILENT", nullptr, SW_SHOWNORMAL);
+                            const std::wstring cmd_args = std::format(L"/c ping 127.0.0.1 -n 2 >nul & start \"\" \"{}\" /SILENT", setup_path);
+                            ShellExecuteW(nullptr, L"open", L"cmd.exe", cmd_args.c_str(), nullptr, SW_HIDE);
+                            self->stop_requested.store(true);
                             PostMessageW(hwnd_copy, WM_COMMAND, ID_TRAY_EXIT, 0);
+                            ExitProcess(0);
+                        } else {
+                            reset_btn();
                         }
                     }).detach();
                     return 0;
@@ -1024,7 +1042,7 @@ struct D3D11Window::Impl {
             if (pill_bg) d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(update_btn_rc, 12.0f, 12.0f), pill_bg);
             if (card_border) d2d_ctx->DrawRoundedRectangle(D2D1::RoundedRect(update_btn_rc, 12.0f, 12.0f), card_border, 1.0f);
             if (accent) {
-                const wchar_t* utxt = L"↻ Actualizar";
+                const wchar_t* utxt = updating_in_progress.load() ? L"Descargando..." : L"↻ Actualizar";
                 d2d_ctx->DrawTextW(utxt, static_cast<UINT32>(wcslen(utxt)), fmt_badge,
                     D2D1::RectF(update_btn_rc.left, update_btn_rc.top + 6.0f, update_btn_rc.right, update_btn_rc.bottom), accent);
             }
