@@ -1,6 +1,7 @@
 #include "video/d3d11_window.hpp"
 
 #include "core/logger.hpp"
+#include "core/updater.hpp"
 #include "net/net_utils.hpp"
 
 #include <Windows.h>
@@ -169,6 +170,7 @@ struct D3D11Window::Impl {
     static constexpr UINT ID_TRAY_FULLSCREEN = 1004;
     static constexpr UINT ID_TRAY_CONSOLE = 1005;
     static constexpr UINT ID_TRAY_EXIT = 1006;
+    static constexpr UINT ID_TRAY_UPDATE = 1007;
 
     NOTIFYICONDATAW nid{};
     bool tray_added = false;
@@ -189,6 +191,7 @@ struct D3D11Window::Impl {
     int onboarding_step = 0; // 0, 1, 2
     std::chrono::steady_clock::time_point onboarding_anim_start{};
     D2D1_RECT_F onboarding_btn_rc{0, 0, 0, 0};
+    D2D1_RECT_F update_btn_rc{0, 0, 0, 0};
 
     static std::wstring get_config_path() {
         PWSTR appdata = nullptr;
@@ -354,6 +357,7 @@ struct D3D11Window::Impl {
             AppendMenuW(menu, MF_STRING | (IsWindowVisible(con) ? MF_CHECKED : 0),
                 ID_TRAY_CONSOLE, L"Consola de logs");
         }
+        AppendMenuW(menu, MF_STRING, ID_TRAY_UPDATE, L"Buscar actualizaciones");
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Salir");
 
         POINT pt{};
@@ -406,12 +410,19 @@ struct D3D11Window::Impl {
             }
             return 0;
         case WM_LBUTTONDOWN:
-            if (self && !self->has_video_frame.load() && self->onboarding_active) {
+            if (self && !self->has_video_frame.load()) {
                 const float mx = static_cast<float>(LOWORD(lp));
                 const float my = static_cast<float>(HIWORD(lp));
-                const auto& r = self->onboarding_btn_rc;
-                if (mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom) {
-                    self->advance_onboarding();
+                if (self->onboarding_active) {
+                    const auto& r = self->onboarding_btn_rc;
+                    if (mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom) {
+                        self->advance_onboarding();
+                        return 0;
+                    }
+                }
+                const auto& ur = self->update_btn_rc;
+                if (mx >= ur.left && mx <= ur.right && my >= ur.top && my <= ur.bottom) {
+                    PostMessageW(h, WM_COMMAND, ID_TRAY_UPDATE, 0);
                     return 0;
                 }
             }
@@ -477,6 +488,39 @@ struct D3D11Window::Impl {
                     if (HWND con = GetConsoleWindow()) {
                         ShowWindow(con, IsWindowVisible(con) ? SW_HIDE : SW_SHOW);
                     }
+                    return 0;
+                case ID_TRAY_UPDATE:
+                    std::thread([hwnd_copy = h]() {
+                        const auto info = core::check_github_release("joshuamzv/AirpWin", "0.8.1");
+                        if (!info.error.empty()) {
+                            MessageBoxW(hwnd_copy, net::utf8_to_wide(info.error).c_str(),
+                                        L"AirpWin — Actualizaciones", MB_OK | MB_ICONINFORMATION);
+                            return;
+                        }
+                        if (!info.available) {
+                            MessageBoxW(hwnd_copy, L"Ya tienes la última versión de AirpWin (v0.8.1).",
+                                        L"AirpWin — Actualizaciones", MB_OK | MB_ICONINFORMATION);
+                            return;
+                        }
+                        const std::wstring msg = net::utf8_to_wide(
+                            std::format("Nueva versión disponible: {}\n¿Deseas descargar e instalar ahora?", info.latest_version));
+                        if (MessageBoxW(hwnd_copy, msg.c_str(), L"AirpWin — Actualización disponible",
+                                        MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                            if (info.download_url.empty()) {
+                                MessageBoxW(hwnd_copy, L"No se encontró AirpWin-Setup.exe en el release.",
+                                            L"AirpWin — Error", MB_OK | MB_ICONWARNING);
+                                return;
+                            }
+                            const std::wstring setup_path = core::download_file_to_temp(info.download_url, L"AirpWin-Setup.exe");
+                            if (setup_path.empty()) {
+                                MessageBoxW(hwnd_copy, L"Error al descargar la actualización.",
+                                            L"AirpWin — Error", MB_OK | MB_ICONERROR);
+                                return;
+                            }
+                            ShellExecuteW(nullptr, L"open", setup_path.c_str(), L"/SILENT", nullptr, SW_SHOWNORMAL);
+                            PostMessageW(hwnd_copy, WM_COMMAND, ID_TRAY_EXIT, 0);
+                        }
+                    }).detach();
                     return 0;
                 case ID_TRAY_EXIT:
                     self->stop_requested.store(true);
@@ -970,11 +1014,20 @@ struct D3D11Window::Impl {
             }
         }
 
-        // Bottom shortcuts bar
+        // Bottom shortcuts bar + Update button
         if (fmt_badge && text_sub) {
             const std::wstring wkeys = L"F11 Pantalla completa   ·   Ctrl+T Fijar arriba   ·   M Silenciar";
             d2d_ctx->DrawTextW(wkeys.c_str(), static_cast<UINT32>(wkeys.size()), fmt_badge,
-                D2D1::RectF(20.0f, h - 38.0f, w - 20.0f, h - 12.0f), text_sub);
+                D2D1::RectF(20.0f, h - 38.0f, w - 180.0f, h - 12.0f), text_sub);
+
+            update_btn_rc = D2D1::RectF(w - 170.0f, h - 42.0f, w - 18.0f, h - 12.0f);
+            if (pill_bg) d2d_ctx->FillRoundedRectangle(D2D1::RoundedRect(update_btn_rc, 12.0f, 12.0f), pill_bg);
+            if (card_border) d2d_ctx->DrawRoundedRectangle(D2D1::RoundedRect(update_btn_rc, 12.0f, 12.0f), card_border, 1.0f);
+            if (accent) {
+                const wchar_t* utxt = L"↻ Actualizar";
+                d2d_ctx->DrawTextW(utxt, static_cast<UINT32>(wcslen(utxt)), fmt_badge,
+                    D2D1::RectF(update_btn_rc.left, update_btn_rc.top + 6.0f, update_btn_rc.right, update_btn_rc.bottom), accent);
+            }
         }
 
         safe_release(btn_bg);

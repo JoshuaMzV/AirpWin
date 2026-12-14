@@ -34,7 +34,9 @@ endif()
 
 add_executable(AirpWin WIN32
     src/main.cpp
+    src/app.rc
     src/core/logger.cpp
+    src/core/updater.cpp
     src/net/net_utils.cpp
     src/net/mdns_publisher.cpp
     src/net/rtsp_server.cpp
@@ -79,6 +81,7 @@ target_link_libraries(AirpWin PRIVATE
     dwrite
     dwmapi
     shell32
+    winhttp
     winmm
     ws2_32
     dnsapi
