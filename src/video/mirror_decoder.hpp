@@ -1,6 +1,6 @@
 #pragma once
 
-#include "video/d3d11_window.hpp"
+#include "video/video_frame_sink.hpp"
 
 #include <array>
 #include <cstdint>
@@ -15,7 +15,7 @@ void run_mirror_video_session(
     const std::array<uint8_t, 16>& aes_ekey,
     const std::array<uint8_t, 32>& ecdh_secret,
     uint64_t stream_connection_id,
-    D3D11Window& window
+    IVideoFrameSink& window
 );
 
 } // namespace airp::video

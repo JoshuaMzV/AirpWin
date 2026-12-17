@@ -1,5 +1,6 @@
 #include "video/d3d11_window.hpp"
 
+#include "audio/smtc_controller.hpp"
 #include "core/logger.hpp"
 #include "core/updater.hpp"
 #include "net/net_utils.hpp"
@@ -22,6 +23,7 @@
 #include <format>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #pragma comment(lib, "d3d11.lib")
@@ -106,6 +108,8 @@ struct D3D11Window::Impl {
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> init_ok{false};
     std::atomic<bool> fullscreen{false};
+    bool multiview_resized = false;
+    airpwin::audio::SmtcController smtc;
     WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
 
     ID3D11Device* device = nullptr;
@@ -141,6 +145,21 @@ struct D3D11Window::Impl {
     std::atomic<bool> nv12_dirty{false};
     std::atomic<bool> active_is_nv12{false};
 
+    // Multi-session Multiview slots (Phase 3)
+    struct VideoSlot {
+        uint64_t session_id = 0;
+        std::string device_name;
+        ID3D11Texture2D* nv12_tex = nullptr;
+        ID3D11ShaderResourceView* y_srv = nullptr;
+        ID3D11ShaderResourceView* uv_srv = nullptr;
+        int tex_w = 0;
+        int tex_h = 0;
+        int vis_w = 0;
+        int vis_h = 0;
+        bool has_frame = false;
+    };
+    std::unordered_map<uint64_t, VideoSlot> slots;
+
     // Double-buffered BGRA fallback exchange
     std::mutex frame_mutex;
     FrameBuffer write_buf;
@@ -171,6 +190,7 @@ struct D3D11Window::Impl {
     static constexpr UINT ID_TRAY_CONSOLE = 1005;
     static constexpr UINT ID_TRAY_EXIT = 1006;
     static constexpr UINT ID_TRAY_UPDATE = 1007;
+    static constexpr UINT ID_TRAY_NEW_INSTANCE = 1008;
 
     NOTIFYICONDATAW nid{};
     bool tray_added = false;
@@ -347,7 +367,18 @@ struct D3D11Window::Impl {
 
     void update_tray_tip(const std::wstring& tip) {
         if (!tray_added) return;
+        nid.uFlags = NIF_TIP;
         wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    void show_tray_notification(const std::wstring& title, const std::wstring& body, const std::wstring& tip = L"") {
+        if (!tray_added) return;
+        nid.uFlags = NIF_INFO | (tip.empty() ? 0 : NIF_TIP);
+        if (!tip.empty()) wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
+        wcsncpy_s(nid.szInfo, body.c_str(), _TRUNCATE);
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
@@ -377,6 +408,7 @@ struct D3D11Window::Impl {
         HWND con = GetConsoleWindow();
         AppendMenuW(menu, MF_STRING | ((con && IsWindowVisible(con)) ? MF_CHECKED : 0),
             ID_TRAY_CONSOLE, L"Consola de logs");
+        AppendMenuW(menu, MF_STRING, ID_TRAY_NEW_INSTANCE, L"Abrir otra instancia (AirpWin 2)");
         AppendMenuW(menu, MF_STRING, ID_TRAY_UPDATE, L"Buscar actualizaciones");
         AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Salir");
 
@@ -512,12 +544,19 @@ struct D3D11Window::Impl {
                 case ID_TRAY_CONSOLE:
                     Impl::toggle_console_window();
                     return 0;
+                case ID_TRAY_NEW_INSTANCE: {
+                    wchar_t exe_path[MAX_PATH]{};
+                    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0) {
+                        ShellExecuteW(nullptr, L"open", exe_path, L"-n \"AirpWin 2\"", nullptr, SW_SHOWNORMAL);
+                    }
+                    return 0;
+                }
                 case ID_TRAY_UPDATE:
                     if (self->updating_in_progress.exchange(true)) return 0;
                     self->standby_dirty.store(true);
                     if (self->frame_event) SetEvent(self->frame_event);
                     std::thread([self, hwnd_copy = h]() {
-                        const auto info = core::check_github_release("JoshuaMzV/AirpWin", "0.9.1");
+                        const auto info = core::check_github_release("JoshuaMzV/AirpWin", "1.0.0");
                         auto reset_btn = [&]() {
                             self->updating_in_progress.store(false);
                             self->standby_dirty.store(true);
@@ -531,7 +570,7 @@ struct D3D11Window::Impl {
                         }
                         if (!info.available) {
                             reset_btn();
-                            MessageBoxW(hwnd_copy, L"Ya tienes la última versión de AirpWin (v0.9.1).",
+                            MessageBoxW(hwnd_copy, L"Ya tienes la última versión de AirpWin (v1.0.0).",
                                         L"AirpWin — Actualizaciones", MB_OK | MB_ICONINFORMATION);
                             return;
                         }
@@ -552,7 +591,7 @@ struct D3D11Window::Impl {
                                             L"AirpWin — Error", MB_OK | MB_ICONERROR);
                                 return;
                             }
-                            const std::wstring cmd_args = std::format(L"/c ping 127.0.0.1 -n 2 >nul & start \"\" \"{}\" /SILENT", setup_path);
+                            const std::wstring cmd_args = std::format(L"/c timeout /t 2 /nobreak >nul & start \"\" \"{}\" /SILENT /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS", setup_path);
                             ShellExecuteW(nullptr, L"open", L"cmd.exe", cmd_args.c_str(), nullptr, SW_HIDE);
                             self->stop_requested.store(true);
                             PostMessageW(hwnd_copy, WM_COMMAND, ID_TRAY_EXIT, 0);
@@ -864,6 +903,26 @@ struct D3D11Window::Impl {
             bgra_tex_w = w;
             bgra_tex_h = h;
         }
+    }
+
+    void draw_viewport_in_rect(int vw, int vh, float rx, float ry, float rw, float rh) {
+        const float cell_aspect = rw / (std::max)(1.0f, rh);
+        const float vid_aspect = static_cast<float>(vw) / static_cast<float>((std::max)(1, vh));
+        D3D11_VIEWPORT vp{};
+        if (cell_aspect > vid_aspect) {
+            vp.Height = rh;
+            vp.Width = vp.Height * vid_aspect;
+            vp.TopLeftX = rx + (rw - vp.Width) * 0.5f;
+            vp.TopLeftY = ry;
+        } else {
+            vp.Width = rw;
+            vp.Height = vp.Width / vid_aspect;
+            vp.TopLeftX = rx;
+            vp.TopLeftY = ry + (rh - vp.Height) * 0.5f;
+        }
+        vp.MinDepth = 0.0f;
+        vp.MaxDepth = 1.0f;
+        context->RSSetViewports(1, &vp);
     }
 
     void draw_viewport(int vw, int vh) {
@@ -1219,6 +1278,87 @@ struct D3D11Window::Impl {
     }
 
     bool render_if_needed() {
+        // Multi-session Multiview grid rendering when 2+ video slots are active.
+        if (nv12_dirty.load()) {
+            std::lock_guard<std::mutex> lock(d3d_mutex);
+            if (slots.size() > 1 && rtv) {
+                nv12_dirty.store(false);
+                const float clear[4] = {0.04f, 0.06f, 0.10f, 1.0f};
+                context->OMSetRenderTargets(1, &rtv, nullptr);
+                context->ClearRenderTargetView(rtv, clear);
+
+                const int total = static_cast<int>(slots.size());
+                int cols = 1;
+                int rows = 1;
+                if (total == 2) {
+                    if (client_w >= client_h) { cols = 2; rows = 1; }
+                    else { cols = 1; rows = 2; }
+                } else if (total == 3) {
+                    if (static_cast<float>(client_w) >= static_cast<float>(client_h) * 1.45f) {
+                        cols = 3; rows = 1;
+                    } else {
+                        cols = 2; rows = 2;
+                    }
+                } else if (total == 4) {
+                    cols = 2; rows = 2;
+                } else {
+                    cols = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(total))));
+                    rows = (total + cols - 1) / cols;
+                }
+
+                const float pad = 12.0f;
+                const float gap = 12.0f;
+                const float usable_w = (std::max)(1.0f, static_cast<float>(client_w) - 2.0f * pad - gap * static_cast<float>(cols - 1));
+                const float usable_h = (std::max)(1.0f, static_cast<float>(client_h) - 2.0f * pad - gap * static_cast<float>(rows - 1));
+                const float cw = usable_w / static_cast<float>(cols);
+                const float ch = usable_h / static_cast<float>(rows);
+
+                int idx = 0;
+                for (auto& kv : slots) {
+                    auto& s = kv.second;
+                    if (s.has_frame && s.y_srv && s.uv_srv && s.vis_w > 0 && s.vis_h > 0) {
+                        const int col = idx % cols;
+                        const int row = idx / cols;
+                        const int items_in_row = (row == rows - 1) ? (total - row * cols) : cols;
+                        const float row_offset_x = (items_in_row < cols)
+                            ? (static_cast<float>(cols - items_in_row) * (cw + gap) * 0.5f)
+                            : 0.0f;
+                        const float rx = pad + row_offset_x + static_cast<float>(col) * (cw + gap);
+                        const float ry = pad + static_cast<float>(row) * (ch + gap);
+                        draw_viewport_in_rect(s.vis_w, s.vis_h, rx, ry, cw, ch);
+
+                        if (uv_cb) {
+                            D3D11_MAPPED_SUBRESOURCE mapped{};
+                            if (SUCCEEDED(context->Map(uv_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                                float* uv = static_cast<float*>(mapped.pData);
+                                uv[0] = static_cast<float>(s.vis_w) / static_cast<float>((std::max)(1, s.tex_w));
+                                uv[1] = static_cast<float>(s.vis_h) / static_cast<float>((std::max)(1, s.tex_h));
+                                uv[2] = 0.0f;
+                                uv[3] = 0.0f;
+                                context->Unmap(uv_cb, 0);
+                            }
+                        }
+
+                        ID3D11ShaderResourceView* srvs[2] = {s.y_srv, s.uv_srv};
+                        context->IASetInputLayout(nullptr);
+                        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        context->VSSetShader(vs, nullptr, 0);
+                        context->PSSetShader(ps_nv12, nullptr, 0);
+                        context->PSSetConstantBuffers(0, 1, &uv_cb);
+                        context->PSSetShaderResources(1, 2, srvs);
+                        context->PSSetSamplers(0, 1, &sampler);
+                        context->Draw(3, 0);
+                        ID3D11ShaderResourceView* null_srvs[2] = {nullptr, nullptr};
+                        context->PSSetShaderResources(1, 2, null_srvs);
+                    }
+                    ++idx;
+                }
+                render_hud_overlay();
+                swap_chain->Present(0, 0);
+                return true;
+            }
+        }
+
         // Prefer zero-copy GPU NV12 path when dirty.
         if (nv12_dirty.exchange(false)) {
             int vw = 0, vh = 0;
@@ -1420,6 +1560,7 @@ bool D3D11Window::start(const std::string& title) {
             DwmSetWindowAttribute(impl_->hwnd, 20, &dark, sizeof(dark));
             impl_->load_onboarding_state();
             impl_->add_tray_icon();
+            impl_->smtc.init(impl_->hwnd);
             ShowWindow(impl_->hwnd, SW_SHOW);
             impl_->standby_dirty.store(true);
         }
@@ -1536,6 +1677,117 @@ void D3D11Window::submit_bgra_frame(const uint8_t* data, int stride, int width, 
     if (impl_->frame_event) SetEvent(impl_->frame_event);
 }
 
+void D3D11Window::register_slot(uint64_t session_id, const std::string& device_name) {
+    std::lock_guard<std::mutex> lock(impl_->d3d_mutex);
+    auto& s = impl_->slots[session_id];
+    s.session_id = session_id;
+    s.device_name = device_name;
+}
+
+void D3D11Window::unregister_slot(uint64_t session_id) {
+    std::lock_guard<std::mutex> lock(impl_->d3d_mutex);
+    auto it = impl_->slots.find(session_id);
+    if (it != impl_->slots.end()) {
+        if (it->second.uv_srv) it->second.uv_srv->Release();
+        if (it->second.y_srv) it->second.y_srv->Release();
+        if (it->second.nv12_tex) it->second.nv12_tex->Release();
+        impl_->slots.erase(it);
+    }
+    if (impl_->slots.size() <= 1) {
+        impl_->multiview_resized = false;
+    }
+    if (impl_->slots.empty()) {
+        impl_->has_video_frame.store(false);
+        impl_->standby_dirty.store(true);
+    }
+    if (impl_->frame_event) SetEvent(impl_->frame_event);
+}
+
+void D3D11Window::submit_slot_nv12(
+    uint64_t session_id,
+    ID3D11Texture2D* src_tex,
+    uint32_t src_subresource,
+    int width,
+    int height
+) {
+    if (!src_tex || width <= 0 || height <= 0 || !running_.load()) return;
+
+    // If only 1 slot is active, also keep the single-screen path updated.
+    {
+        std::lock_guard<std::mutex> lock(impl_->d3d_mutex);
+        if (!impl_->device || !impl_->context) return;
+
+        D3D11_TEXTURE2D_DESC src_desc{};
+        src_tex->GetDesc(&src_desc);
+        const int tw = static_cast<int>(src_desc.Width);
+        const int th = static_cast<int>(src_desc.Height);
+
+        auto& s = impl_->slots[session_id];
+        s.session_id = session_id;
+        if (!s.nv12_tex || s.tex_w != tw || s.tex_h != th) {
+            if (s.uv_srv) { s.uv_srv->Release(); s.uv_srv = nullptr; }
+            if (s.y_srv)  { s.y_srv->Release();  s.y_srv = nullptr; }
+            if (s.nv12_tex) { s.nv12_tex->Release(); s.nv12_tex = nullptr; }
+
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = static_cast<UINT>(tw);
+            td.Height = static_cast<UINT>(th);
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_NV12;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(impl_->device->CreateTexture2D(&td, nullptr, &s.nv12_tex)) && s.nv12_tex) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC yd{};
+                yd.Format = DXGI_FORMAT_R8_UNORM;
+                yd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                yd.Texture2D.MipLevels = 1;
+                impl_->device->CreateShaderResourceView(s.nv12_tex, &yd, &s.y_srv);
+
+                D3D11_SHADER_RESOURCE_VIEW_DESC uvd{};
+                uvd.Format = DXGI_FORMAT_R8G8_UNORM;
+                uvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                uvd.Texture2D.MipLevels = 1;
+                impl_->device->CreateShaderResourceView(s.nv12_tex, &uvd, &s.uv_srv);
+                s.tex_w = tw;
+                s.tex_h = th;
+            }
+        }
+        if (s.nv12_tex) {
+            impl_->context->CopySubresourceRegion(s.nv12_tex, 0, 0, 0, 0, src_tex, src_subresource, nullptr);
+            s.vis_w = width;
+            s.vis_h = height;
+            s.has_frame = true;
+        }
+    }
+
+    if (impl_->slots.size() <= 1) {
+        submit_nv12_d3d11_texture(src_tex, src_subresource, width, height);
+    } else {
+        impl_->active_is_nv12.store(true);
+        impl_->has_video_frame.store(true);
+        impl_->nv12_dirty.store(true);
+        if (!impl_->multiview_resized && impl_->hwnd && !impl_->fullscreen.load()) {
+            impl_->multiview_resized = true;
+            MONITORINFO mi{sizeof(mi)};
+            RECT rc{0, 0, 1280, 720};
+            DWORD style = static_cast<DWORD>(GetWindowLongW(impl_->hwnd, GWL_STYLE));
+            AdjustWindowRect(&rc, style, FALSE);
+            const int ww = rc.right - rc.left;
+            const int wh = rc.bottom - rc.top;
+            if (GetMonitorInfoW(MonitorFromWindow(impl_->hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                const int cx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - ww) / 2;
+                const int cy = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - wh) / 2;
+                SetWindowPos(impl_->hwnd, nullptr, cx, cy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+            } else {
+                SetWindowPos(impl_->hwnd, nullptr, 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        if (impl_->frame_event) SetEvent(impl_->frame_event);
+    }
+}
+
 void D3D11Window::set_title(const std::string& title) {
     if (impl_->hwnd) {
         SetWindowTextW(impl_->hwnd, net::utf8_to_wide(title).c_str());
@@ -1567,8 +1819,12 @@ void D3D11Window::set_connected_device(const std::string& device_name) {
         impl_->has_video_frame.store(false);
         impl_->standby_dirty.store(true);
         set_title("AirpWin");
-        impl_->update_tray_tip(L"AirpWin — Listo");
+        impl_->show_tray_notification(L"AirpWin", L"Dispositivo desconectado", L"AirpWin — Listo");
+        impl_->smtc.clear();
         if (impl_->hwnd && !impl_->fullscreen.load()) {
+            if (!IsWindowVisible(impl_->hwnd)) {
+                ShowWindow(impl_->hwnd, SW_SHOW);
+            }
             MONITORINFO mi{sizeof(mi)};
             RECT rc{0, 0, 960, 540};
             DWORD style = static_cast<DWORD>(GetWindowLongW(impl_->hwnd, GWL_STYLE));
@@ -1586,20 +1842,11 @@ void D3D11Window::set_connected_device(const std::string& device_name) {
     } else {
         impl_->standby_dirty.store(true);
         set_title(std::format("AirpWin — {}", device_name));
-        impl_->update_tray_tip(net::utf8_to_wide(std::format("AirpWin — {}", device_name)));
+        impl_->show_tray_notification(L"Dispositivo conectado", net::utf8_to_wide(device_name),
+                                      net::utf8_to_wide(std::format("AirpWin — {}", device_name)));
         impl_->show_hud(2800);
         if (impl_->hwnd && !impl_->has_video_frame.load() && !impl_->fullscreen.load()) {
-            MONITORINFO mi{sizeof(mi)};
-            if (GetMonitorInfoW(MonitorFromWindow(impl_->hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-                RECT rc{0, 0, 360, 108};
-                DWORD style = static_cast<DWORD>(GetWindowLongW(impl_->hwnd, GWL_STYLE));
-                AdjustWindowRect(&rc, style, FALSE);
-                const int ww = rc.right - rc.left;
-                const int wh = rc.bottom - rc.top;
-                const int x = mi.rcWork.right - ww - 16;
-                const int y = mi.rcWork.bottom - wh - 16;
-                SetWindowPos(impl_->hwnd, nullptr, x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
+            ShowWindow(impl_->hwnd, SW_HIDE);
         }
     }
     if (impl_->frame_event) SetEvent(impl_->frame_event);
@@ -1619,8 +1866,17 @@ void D3D11Window::set_now_playing(const std::string& title, const std::string& a
         }
     }
     if (changed) {
+        if (!title.empty()) {
+            impl_->smtc.set_metadata(title, artist);
+            impl_->smtc.set_playing(true);
+        }
         impl_->standby_dirty.store(true);
         if (impl_->frame_event) SetEvent(impl_->frame_event);
+        if (impl_->hwnd && !IsWindowVisible(impl_->hwnd) && !title.empty()) {
+            const std::wstring body = net::utf8_to_wide(
+                artist.empty() ? title : std::format("{} — {}", title, artist));
+            impl_->show_tray_notification(L"Reproduciendo ahora", body);
+        }
     }
 }
 

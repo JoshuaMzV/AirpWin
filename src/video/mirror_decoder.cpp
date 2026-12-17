@@ -1,4 +1,5 @@
 #include "video/mirror_decoder.hpp"
+#include "video/video_frame_sink.hpp"
 
 #include "core/logger.hpp"
 
@@ -169,7 +170,7 @@ void run_mirror_video_session(
     const std::array<uint8_t, 16>& aes_ekey,
     const std::array<uint8_t, 32>& ecdh_secret,
     uint64_t stream_connection_id,
-    D3D11Window& window
+    IVideoFrameSink& window
 ) {
     SOCKET sock = static_cast<SOCKET>(client_socket);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);

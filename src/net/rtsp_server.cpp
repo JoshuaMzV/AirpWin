@@ -1,6 +1,7 @@
 #include "net/rtsp_server.hpp"
 
 #include "core/logger.hpp"
+#include "core/session_manager.hpp"
 #include "audio/audio_player.hpp"
 #include "protocol/airplay_capabilities.hpp"
 #include "protocol/fairplay_v3.hpp"
@@ -273,6 +274,12 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
     std::array<uint8_t, 16> session_ekey{};
     std::array<uint8_t, 16> session_eiv{};
     bool has_session_ekey = false;
+    std::string client_name = peer_ip;
+    std::string client_device_id;
+
+    static core::SessionManager g_session_manager;
+    auto session = g_session_manager.create_session(peer_ip, window_);
+    video::D3D11Window& win = *session->target_window;
     bool has_session_eiv = false;
     std::atomic<float> audio_volume_db{-15.0f};
     std::atomic<bool> audio_stop{false};
@@ -379,6 +386,11 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                     } else if (t == PLIST_STRING) {
                         char* s = nullptr;
                         plist_get_string_val(val, &s);
+                        if (std::string(key) == "name" && s && *s) {
+                            client_name = s;
+                        } else if (std::string(key) == "deviceID" && s && *s) {
+                            client_device_id = s;
+                        }
                         log::write(log::Level::Info, "SETUP", std::format("  {} = '{}'", key, s ? s : ""));
                         if (s) plist_mem_free(s);
                     } else if (t == PLIST_DATA) {
@@ -403,6 +415,7 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                     free(key);
                 }
                 free(it);
+                g_session_manager.update_session_identity(session->id, client_device_id, client_name);
 
                 // Build minimal SETUP response bplist00 with eventPort / timingPort / streams.
                 plist_t rsp_plist = plist_new_dict();
@@ -453,7 +466,7 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                                 const auto ekey_copy = session_ekey;
                                 const auto ecdh_copy = pv_session.shared_secret;
                                 const bool has_key = has_session_ekey;
-                                std::thread([this, vs, vport, ekey_copy, ecdh_copy, has_key, stream_conn_id]() {
+                                std::thread([this, session, vs, vport, ekey_copy, ecdh_copy, has_key, stream_conn_id]() {
                                     SOCKET c = accept(vs, nullptr, nullptr);
                                     if (c != INVALID_SOCKET) {
                                         BOOL nodelay = TRUE;
@@ -464,7 +477,7 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                                                    std::format("iPhone connected to video stream port {}!", vport));
                                         if (has_key) {
                                             video::run_mirror_video_session(
-                                                static_cast<uintptr_t>(c), ekey_copy, ecdh_copy, stream_conn_id, window_);
+                                                static_cast<uintptr_t>(c), ekey_copy, ecdh_copy, stream_conn_id, *session->video_sink);
                                         } else {
                                             log::write(log::Level::Error, "VIDEO", "Missing decrypted ekey; cannot decrypt stream");
                                             closesocket(c);
@@ -506,7 +519,7 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                             plist_dict_set_item(so, "controlPort", plist_new_uint(cport));
                             log::write(log::Level::Info, "AUDIO",
                                        std::format("Audio UDP ports ready: data={} control={} ct={}", aport, cport, audio_ct));
-                            window_.set_connected_device(peer_ip);
+                            win.set_connected_device(client_name);
                             if (as != INVALID_SOCKET && has_session_ekey && has_session_eiv) {
                                 // Clean up any previous audio stream thread before spawning the new one.
                                 if (!audio_threads.empty()) {
@@ -663,7 +676,7 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                         if (t_end > t_start) {
                             const int dur_s = static_cast<int>((t_end - t_start) / 44100);
                             const int pos_s = (t_curr >= t_start) ? static_cast<int>((t_curr - t_start) / 44100) : 0;
-                            window_.set_now_playing("", "", pos_s, dur_s);
+                            win.set_now_playing("", "", pos_s, dur_s);
                         }
                     }
                 } catch (...) {}
@@ -685,7 +698,7 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
                 const std::string title = read_dmap_tag("minm");
                 const std::string artist = read_dmap_tag("asar");
                 if (!title.empty() || !artist.empty()) {
-                    window_.set_now_playing(title, artist, 0, 0);
+                    win.set_now_playing(title, artist, 0, 0);
                 }
             }
             resp = build_response(proto, 200, "OK", cseq, "", "");
@@ -733,8 +746,8 @@ void RtspServer::handle_client(uintptr_t socket_handle, const std::string& peer_
         if (t.joinable()) t.join();
     }
     closesocket(sock);
-    window_.set_connected_device("");
-    log::write(log::Level::Net, "CONN", std::format("Client disconnected {}:{}", peer_ip, peer_port));
+    g_session_manager.remove_session(session->id);
+    log::write(log::Level::Net, "CONN", std::format("Client disconnected {}:{} (session #{})", peer_ip, peer_port, session->id));
 }
 
 } // namespace airp::net

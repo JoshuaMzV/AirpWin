@@ -36,6 +36,7 @@ add_executable(AirpWin WIN32
     src/main.cpp
     src/app.rc
     src/core/logger.cpp
+    src/core/session_manager.cpp
     src/core/updater.cpp
     src/net/net_utils.cpp
     src/net/mdns_publisher.cpp
@@ -46,6 +47,7 @@ add_executable(AirpWin WIN32
     src/video/d3d11_window.cpp
     src/video/mirror_decoder.cpp
     src/audio/audio_player.cpp
+    src/audio/smtc_controller.cpp
 )
 
 target_include_directories(AirpWin PRIVATE
@@ -83,6 +85,7 @@ target_link_libraries(AirpWin PRIVATE
     shell32
     winhttp
     winmm
+    runtimeobject
     ws2_32
     dnsapi
     iphlpapi

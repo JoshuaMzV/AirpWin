@@ -8,6 +8,7 @@
 
 #include <WinSock2.h>
 #include <Windows.h>
+#include <shobjidl.h>
 
 #include <cstdlib>
 #include <cstdio>
@@ -36,6 +37,26 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
 }
 
 int main(int argc, char* argv[]) {
+    SetCurrentProcessExplicitAppUserModelID(L"AirpWin.AirPlay2.Receiver");
+    {
+        HKEY hkey = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                            L"Software\\Classes\\AppUserModelId\\AirpWin.AirPlay2.Receiver",
+                            0, nullptr, 0, KEY_WRITE, nullptr, &hkey, nullptr) == ERROR_SUCCESS) {
+            const wchar_t* name = L"AirpWin";
+            RegSetValueExW(hkey, L"DisplayName", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(name),
+                           static_cast<DWORD>((wcslen(name) + 1) * sizeof(wchar_t)));
+            wchar_t exe_path[MAX_PATH]{};
+            DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+            if (len > 0 && len < MAX_PATH) {
+                RegSetValueExW(hkey, L"IconUri", 0, REG_SZ,
+                               reinterpret_cast<const BYTE*>(exe_path),
+                               static_cast<DWORD>((len + 1) * sizeof(wchar_t)));
+            }
+            RegCloseKey(hkey);
+        }
+    }
     airp::log::init_console();
 
     std::string display_name = "AirpWin";
