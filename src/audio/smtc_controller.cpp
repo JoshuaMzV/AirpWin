@@ -23,6 +23,42 @@ SmtcController::~SmtcController() {
     shutdown();
 }
 
+static bool try_init_smtc_seh(HWND hwnd,
+                              WMedia::ISystemMediaTransportControls** out_smtc,
+                              WMedia::ISystemMediaTransportControlsDisplayUpdater** out_updater,
+                              WMedia::IMusicDisplayProperties** out_music) {
+    __try {
+        HSTRING class_id = nullptr;
+        const wchar_t* class_name = RuntimeClass_Windows_Media_SystemMediaTransportControls;
+        HRESULT hr = WindowsCreateString(class_name, static_cast<UINT32>(wcslen(class_name)), &class_id);
+        if (FAILED(hr)) return false;
+
+        ISystemMediaTransportControlsInterop* interop = nullptr;
+        hr = RoGetActivationFactory(class_id, __uuidof(ISystemMediaTransportControlsInterop), reinterpret_cast<void**>(&interop));
+        WindowsDeleteString(class_id);
+        if (FAILED(hr) || !interop) return false;
+
+        hr = interop->GetForWindow(hwnd, __uuidof(WMedia::ISystemMediaTransportControls), reinterpret_cast<void**>(out_smtc));
+        interop->Release();
+        if (FAILED(hr) || !*out_smtc) return false;
+
+        (*out_smtc)->put_IsEnabled(TRUE);
+        (*out_smtc)->put_IsPlayEnabled(TRUE);
+        (*out_smtc)->put_IsPauseEnabled(TRUE);
+        (*out_smtc)->put_IsNextEnabled(FALSE);
+        (*out_smtc)->put_IsPreviousEnabled(FALSE);
+        (*out_smtc)->put_PlaybackStatus(WMedia::MediaPlaybackStatus_Closed);
+
+        if (SUCCEEDED((*out_smtc)->get_DisplayUpdater(out_updater)) && *out_updater) {
+            (*out_updater)->put_Type(WMedia::MediaPlaybackType_Music);
+            (*out_updater)->get_MusicProperties(out_music);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool SmtcController::init(HWND hwnd) {
     if (!hwnd) return false;
     if (impl_) return true;
@@ -39,38 +75,16 @@ bool SmtcController::init(HWND hwnd) {
         return false;
     }
 
-    HSTRING class_id = nullptr;
-    const wchar_t* class_name = RuntimeClass_Windows_Media_SystemMediaTransportControls;
-    hr = WindowsCreateString(class_name, static_cast<UINT32>(wcslen(class_name)), &class_id);
-    if (FAILED(hr)) {
+    WMedia::ISystemMediaTransportControls* raw_smtc = nullptr;
+    WMedia::ISystemMediaTransportControlsDisplayUpdater* raw_updater = nullptr;
+    WMedia::IMusicDisplayProperties* raw_music = nullptr;
+    const bool ok = try_init_smtc_seh(hwnd, &raw_smtc, &raw_updater, &raw_music);
+    impl_->smtc.Attach(raw_smtc);
+    impl_->updater.Attach(raw_updater);
+    impl_->music_props.Attach(raw_music);
+    if (!ok) {
         shutdown();
         return false;
-    }
-
-    ComPtr<ISystemMediaTransportControlsInterop> interop;
-    hr = RoGetActivationFactory(class_id, IID_PPV_ARGS(&interop));
-    WindowsDeleteString(class_id);
-    if (FAILED(hr) || !interop) {
-        shutdown();
-        return false;
-    }
-
-    hr = interop->GetForWindow(hwnd, IID_PPV_ARGS(&impl_->smtc));
-    if (FAILED(hr) || !impl_->smtc) {
-        shutdown();
-        return false;
-    }
-
-    impl_->smtc->put_IsEnabled(TRUE);
-    impl_->smtc->put_IsPlayEnabled(TRUE);
-    impl_->smtc->put_IsPauseEnabled(TRUE);
-    impl_->smtc->put_IsNextEnabled(FALSE);
-    impl_->smtc->put_IsPreviousEnabled(FALSE);
-    impl_->smtc->put_PlaybackStatus(WMedia::MediaPlaybackStatus_Closed);
-
-    if (SUCCEEDED(impl_->smtc->get_DisplayUpdater(&impl_->updater)) && impl_->updater) {
-        impl_->updater->put_Type(WMedia::MediaPlaybackType_Music);
-        impl_->updater->get_MusicProperties(&impl_->music_props);
     }
     return true;
 }
