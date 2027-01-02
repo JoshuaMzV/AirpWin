@@ -1,4 +1,5 @@
 #include "audio_alsa.hpp"
+#include "core/logger.hpp"
 #include "mdns_avahi.hpp"
 #include "protocol/airplay_capabilities.hpp"
 #include "protocol/fairplay_v3.hpp"
@@ -24,6 +25,14 @@ extern "C" {
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace airp::log {
+void write(Level, std::string_view tag, std::string_view msg) {
+    std::fprintf(stderr, "[%.*s] %.*s\n",
+                 static_cast<int>(tag.size()), tag.data(),
+                 static_cast<int>(msg.size()), msg.data());
+}
+} // namespace airp::log
 
 namespace {
 std::atomic<bool> g_running{true};
