@@ -1,6 +1,7 @@
 #include "audio_alsa.hpp"
 #include <alsa/asoundlib.h>
 #include <cstdio>
+#include <cstdlib>
 
 namespace airp::linux_port {
 
@@ -10,12 +11,15 @@ AlsaOutput::~AlsaOutput() {
 
 bool AlsaOutput::open(unsigned int sample_rate, unsigned int channels) {
     close();
+    const char* dev = std::getenv("AIRPWIN_ALSA_DEVICE");
+    if (!dev || !*dev) dev = "default";
     snd_pcm_t* pcm = nullptr;
-    int err = snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0);
+    int err = snd_pcm_open(&pcm, dev, SND_PCM_STREAM_PLAYBACK, 0);
     if (err < 0) {
-        std::fprintf(stderr, "[ALSA] snd_pcm_open failed: %s\n", snd_strerror(err));
+        std::fprintf(stderr, "[ALSA] snd_pcm_open(%s) failed: %s\n", dev, snd_strerror(err));
         return false;
     }
+    std::printf("[ALSA] Opened %s (%u Hz, %u ch)\n", dev, sample_rate, channels);
     err = snd_pcm_set_params(pcm,
                              SND_PCM_FORMAT_S16_LE,
                              SND_PCM_ACCESS_RW_INTERLEAVED,
