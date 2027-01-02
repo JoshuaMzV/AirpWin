@@ -20,13 +20,6 @@ public:
     uint8_t* map_back_buffer(uint32_t& out_stride);
     void present();
 
-private:
-    int fd_ = -1;
-    uint32_t conn_id_ = 0;
-    uint32_t crtc_id_ = 0;
-    uint32_t width_ = 0;
-    uint32_t height_ = 0;
-
     struct Buffer {
         uint32_t fb_id = 0;
         uint32_t handle = 0;
@@ -34,6 +27,13 @@ private:
         uint64_t size = 0;
         uint8_t* map = nullptr;
     };
+
+private:
+    int fd_ = -1;
+    uint32_t conn_id_ = 0;
+    uint32_t crtc_id_ = 0;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
     Buffer bufs_[2]{};
     int front_ = 0;
 };
