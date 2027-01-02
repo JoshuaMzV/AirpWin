@@ -80,6 +80,8 @@ void run_udp_audio(int data_fd, int ctrl_fd,
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
     AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
     if (ctx) {
+        ctx->sample_rate = 44100;
+        ctx->ch_layout = AV_CHANNEL_LAYOUT_STEREO;
         static const uint8_t kAacEldExtradata[4] = {0xF8, 0xE8, 0x50, 0x00};
         ctx->extradata = static_cast<uint8_t*>(av_mallocz(4 + AV_INPUT_BUFFER_PADDING_SIZE));
         if (ctx->extradata) {
