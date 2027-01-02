@@ -14,7 +14,6 @@ pkg_check_modules(PLIST REQUIRED libplist-2.0)
 pkg_check_modules(FFMPEG REQUIRED libavcodec libavutil libswresample)
 
 add_library(playfair STATIC
-    ../third_party/playfair/fairplay_playfair.c
     ../third_party/playfair/hand_garble.c
     ../third_party/playfair/modified_md5.c
     ../third_party/playfair/omg_hax.c
