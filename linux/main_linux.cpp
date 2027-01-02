@@ -36,7 +36,15 @@ void write(Level, std::string_view tag, std::string_view msg) {
 
 namespace {
 std::atomic<bool> g_running{true};
-void sig_handler(int) { g_running.store(false); }
+int g_srv_fd = -1;
+void sig_handler(int) {
+    g_running.store(false);
+    if (g_srv_fd >= 0) {
+        shutdown(g_srv_fd, SHUT_RDWR);
+        close(g_srv_fd);
+        g_srv_fd = -1;
+    }
+}
 
 int bind_udp_port(uint16_t& port_out) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -179,21 +187,36 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                 fp_sess.handle_fp_setup(body, rsp, err);
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/octet-stream", rsp);
             } else if (hdr.rfind("SETUP", 0) == 0) {
-                uint16_t dport = 0, cport = 0;
-                int dfd = bind_udp_port(dport);
-                int cfd = bind_udp_port(cport);
-                if (dfd >= 0) {
-                    audio_stop.store(false);
-                    audio_thread = std::thread(run_udp_audio, dfd, cfd, std::ref(audio_stop));
+                plist_t req_pl = nullptr;
+                if (!body.empty()) {
+                    plist_from_memory(reinterpret_cast<const char*>(body.data()), static_cast<uint32_t>(body.size()), &req_pl);
                 }
+                plist_t req_streams = req_pl ? plist_dict_get_item(req_pl, "streams") : nullptr;
                 plist_t resp = plist_new_dict();
-                plist_t streams = plist_new_array();
-                plist_t s = plist_new_dict();
-                plist_dict_set_item(s, "type", plist_new_uint(96));
-                plist_dict_set_item(s, "dataPort", plist_new_uint(dport));
-                plist_dict_set_item(s, "controlPort", plist_new_uint(cport));
-                plist_array_append_item(streams, s);
-                plist_dict_set_item(resp, "streams", streams);
+
+                if (!req_streams) {
+                    // SETUP #1: session / timing / eventPort
+                    plist_dict_set_item(resp, "eventPort", plist_new_uint(0));
+                    plist_dict_set_item(resp, "timingPort", plist_new_uint(0));
+                } else {
+                    // SETUP #2: audio stream
+                    uint16_t dport = 0, cport = 0;
+                    int dfd = bind_udp_port(dport);
+                    int cfd = bind_udp_port(cport);
+                    if (dfd >= 0) {
+                        audio_stop.store(false);
+                        audio_thread = std::thread(run_udp_audio, dfd, cfd, std::ref(audio_stop));
+                    }
+                    plist_t streams = plist_new_array();
+                    plist_t s = plist_new_dict();
+                    plist_dict_set_item(s, "type", plist_new_uint(96));
+                    plist_dict_set_item(s, "dataPort", plist_new_uint(dport));
+                    plist_dict_set_item(s, "controlPort", plist_new_uint(cport));
+                    plist_array_append_item(streams, s);
+                    plist_dict_set_item(resp, "streams", streams);
+                }
+
+                if (req_pl) plist_free(req_pl);
                 char* bin = nullptr;
                 uint32_t blen = 0;
                 plist_to_bin(resp, &bin, &blen);
@@ -246,7 +269,8 @@ int main(int argc, char* argv[]) {
     id.pi_uuid = "d8bbc167-5a1b-4c2d-9e3f-d8bbc16734a1";
     const auto info_bplist = airp::protocol::build_info_binary_plist(id, pairing_ctx.ed25519_public_key());
 
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    g_srv_fd = socket(AF_INET, SOCK_STREAM, 0);
+    int srv = g_srv_fd;
     int opt = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     sockaddr_in addr{};

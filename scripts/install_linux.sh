@@ -34,7 +34,8 @@ WantedBy=multi-user.target
 EOF
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now airpwin-audio.service
+sudo systemctl enable airpwin-audio.service
+sudo systemctl restart airpwin-audio.service
 
 echo ""
 echo "=== Instalado y corriendo ==="
