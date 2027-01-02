@@ -196,8 +196,27 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
 
                 if (!req_streams) {
                     // SETUP #1: session / timing / eventPort
+                    uint16_t tport = 0;
+                    int tfd = bind_udp_port(tport);
+                    if (tfd >= 0) {
+                        std::thread([tfd]() {
+                            uint8_t buf[64];
+                            timeval tv{0, 500000};
+                            setsockopt(tfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                            while (g_running.load()) {
+                                sockaddr_in cli{};
+                                socklen_t clen = sizeof(cli);
+                                ssize_t n = recvfrom(tfd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&cli), &clen);
+                                if (n >= 32 && (buf[1] & 0x7F) == 82) {
+                                    buf[1] = 0xD3; // NTP timing response (PT=83)
+                                    sendto(tfd, buf, 32, 0, reinterpret_cast<sockaddr*>(&cli), clen);
+                                }
+                            }
+                            close(tfd);
+                        }).detach();
+                    }
                     plist_dict_set_item(resp, "eventPort", plist_new_uint(0));
-                    plist_dict_set_item(resp, "timingPort", plist_new_uint(0));
+                    plist_dict_set_item(resp, "timingPort", plist_new_uint(tport));
                 } else {
                     // SETUP #2: audio stream
                     uint16_t dport = 0, cport = 0;
@@ -224,6 +243,10 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                 plist_mem_free(bin);
                 plist_free(resp);
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/x-apple-binary-plist", out);
+            } else if (hdr.rfind("GET_PARAMETER", 0) == 0) {
+                std::string vol = "volume: -15.000000\r\n";
+                std::vector<uint8_t> out(vol.begin(), vol.end());
+                send_rtsp_response(client_fd, cseq, 200, "OK", "text/parameters", out);
             } else if (hdr.rfind("TEARDOWN", 0) == 0) {
                 audio_stop.store(true);
                 send_rtsp_response(client_fd, cseq, 200, "OK", "", {});
