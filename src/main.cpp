@@ -36,7 +36,28 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
     return main(__argc, __argv);
 }
 
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
+    char mod_path[MAX_PATH] = "unknown";
+    HMODULE hmod = nullptr;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress);
+    uintptr_t base = 0;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(addr), &hmod) && hmod) {
+        GetModuleFileNameA(hmod, mod_path, MAX_PATH);
+        base = reinterpret_cast<uintptr_t>(hmod);
+    }
+    char msg[512]{};
+    snprintf(msg, sizeof(msg),
+             "Crash: 0x%08lX\nModule: %s\nOffset: 0x%llX",
+             ep->ExceptionRecord->ExceptionCode,
+             mod_path,
+             static_cast<unsigned long long>(addr - base));
+    MessageBoxA(nullptr, msg, "AirpWin Crash Report", MB_OK | MB_ICONERROR);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int main(int argc, char* argv[]) {
+    SetUnhandledExceptionFilter(crash_handler);
     SetCurrentProcessExplicitAppUserModelID(L"AirpWin.AirPlay2.Receiver");
     {
         HKEY hkey = nullptr;
