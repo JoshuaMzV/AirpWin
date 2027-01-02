@@ -231,10 +231,9 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                         plist_t ek = plist_dict_get_item(req_pl, "ekey");
                         plist_t ei = plist_dict_get_item(req_pl, "eiv");
                         if (ek && plist_get_node_type(ek) == PLIST_DATA && ei && plist_get_node_type(ei) == PLIST_DATA) {
-                            const char* ek_p = nullptr; uint64_t ek_l = 0;
-                            const char* ei_p = nullptr; uint64_t ei_l = 0;
-                            plist_get_data_ptr(ek, &ek_p, &ek_l);
-                            plist_get_data_ptr(ei, &ei_p, &ei_l);
+                            uint64_t ek_l = 0, ei_l = 0;
+                            const char* ek_p = plist_get_data_ptr(ek, &ek_l);
+                            const char* ei_p = plist_get_data_ptr(ei, &ei_l);
                             if (ek_p && ek_l == 72 && ei_p && ei_l == 16) {
                                 std::array<uint8_t, 72> ek72{};
                                 std::memcpy(ek72.data(), ek_p, 72);
