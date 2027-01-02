@@ -171,12 +171,14 @@ void DrmOutput::clear_both() {
     }
 }
 
-void DrmOutput::present() {
-    if (fd_ < 0) return;
+bool DrmOutput::present() {
+    if (fd_ < 0) return false;
     int back = 1 - front_;
     if (drmModePageFlip(fd_, crtc_id_, bufs_[back].fb_id, 0, nullptr) == 0) {
         front_ = back;
+        return true;
     }
+    return false;
 }
 
 } // namespace airp::linux_port

@@ -19,7 +19,7 @@ public:
     uint32_t screen_height() const { return height_; }
     uint8_t* map_back_buffer(uint32_t& out_stride);
     void clear_both();
-    void present();
+    bool present();
 
     struct Buffer {
         uint32_t fb_id = 0;

@@ -22,6 +22,7 @@ extern "C" {
 }
 
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -161,6 +162,11 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
     std::vector<uint8_t> payload;
     std::vector<uint8_t> annexb;
 
+    using clk = std::chrono::steady_clock;
+    auto stat_t0 = clk::now();
+    int stat_frames = 0, stat_flips = 0, stat_busy = 0;
+    double sum_dec = 0, sum_sws = 0, sum_copy = 0, sum_flip = 0;
+
     uint8_t hdr[128];
     while (!stop_flag.load() && g_running.load()) {
         if (!recv_exact(cli, hdr, 128, stop_flag)) break;
@@ -223,10 +229,12 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
         }
 
         if (ctx && pkt && frame && !annexb.empty()) {
+            auto t0 = clk::now();
             pkt->data = annexb.data();
             pkt->size = static_cast<int>(annexb.size());
             if (avcodec_send_packet(ctx, pkt) >= 0) {
                 while (avcodec_receive_frame(ctx, frame) >= 0) {
+                    auto t1 = clk::now();
                     const uint32_t sw = drm.screen_width();
                     const uint32_t sh = drm.screen_height();
                     if (sw == 0 || sh == 0 || frame->width <= 0 || frame->height <= 0) continue;
@@ -252,6 +260,7 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
                         uint8_t* tmp_dst[1] = {rgb_tmp.data()};
                         int tmp_stride[1] = {dw * 4};
                         sws_scale(sws, frame->data, frame->linesize, 0, frame->height, tmp_dst, tmp_stride);
+                        auto t2 = clk::now();
 
                         uint32_t stride = 0;
                         uint8_t* fb = drm.map_back_buffer(stride);
@@ -261,9 +270,32 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
                                 std::memcpy(fb + (dy + y) * stride + dx * 4,
                                             rgb_tmp.data() + y * row_bytes, row_bytes);
                             }
-                            drm.present();
+                            auto t3 = clk::now();
+                            bool flipped = drm.present();
+                            auto t4 = clk::now();
+
+                            sum_dec += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                            sum_sws += std::chrono::duration<double, std::milli>(t2 - t1).count();
+                            sum_copy += std::chrono::duration<double, std::milli>(t3 - t2).count();
+                            sum_flip += std::chrono::duration<double, std::milli>(t4 - t3).count();
+                            ++stat_frames;
+                            if (flipped) ++stat_flips; else ++stat_busy;
+
+                            double elapsed = std::chrono::duration<double>(t4 - stat_t0).count();
+                            if (elapsed >= 2.0) {
+                                std::printf("[VIDEO] %dx%d -> %dx%d | %.1f fps | dec=%.1fms sws=%.1fms copy=%.1fms flip=%.1fms (ok=%d busy=%d)\n",
+                                            frame->width, frame->height, dw, dh,
+                                            stat_frames / elapsed,
+                                            sum_dec / stat_frames, sum_sws / stat_frames,
+                                            sum_copy / stat_frames, sum_flip / stat_frames,
+                                            stat_flips, stat_busy);
+                                stat_t0 = t4;
+                                stat_frames = stat_flips = stat_busy = 0;
+                                sum_dec = sum_sws = sum_copy = sum_flip = 0;
+                            }
                         }
                     }
+                    t0 = clk::now();
                 }
             }
         }
