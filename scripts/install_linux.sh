@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== AirpWin Linux (armhf / ARMv7) - Fase 1: AirPlay Audio ==="
+echo "=== AirpWin Linux (armhf / ARMv7) - Fase 2: AirPlay Audio + Video (DRM/KMS) ==="
 
 sudo apt-get update
 sudo apt-get install -y \
     build-essential cmake pkg-config git \
-    libavahi-client-dev libasound2-dev \
+    libavahi-client-dev libasound2-dev libdrm-dev \
     libssl-dev libplist-dev \
-    libavcodec-dev libavutil-dev libswresample-dev
+    libavcodec-dev libavutil-dev libswresample-dev libswscale-dev
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"

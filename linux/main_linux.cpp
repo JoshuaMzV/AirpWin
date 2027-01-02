@@ -1,4 +1,5 @@
 #include "audio_alsa.hpp"
+#include "video_drm.hpp"
 #include "core/logger.hpp"
 #include "mdns_avahi.hpp"
 #include "protocol/airplay_capabilities.hpp"
@@ -17,6 +18,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
+#include <libswscale/swscale.h>
 }
 
 #include <atomic>
@@ -64,6 +66,209 @@ int bind_udp_port(uint16_t& port_out) {
     getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
     port_out = ntohs(addr.sin_port);
     return fd;
+}
+
+int bind_tcp_port(uint16_t& port_out) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port_out);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(fd, 1) < 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t len = sizeof(addr);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    port_out = ntohs(addr.sin_port);
+    return fd;
+}
+
+bool recv_exact(int fd, uint8_t* dst, size_t len, std::atomic<bool>& stop_flag) {
+    size_t got = 0;
+    while (got < len && !stop_flag.load() && g_running.load()) {
+        ssize_t n = recv(fd, dst + got, len - got, 0);
+        if (n <= 0) return false;
+        got += static_cast<size_t>(n);
+    }
+    return got == len;
+}
+
+void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
+                   std::array<uint8_t, 32> ecdh_secret, uint64_t stream_conn_id,
+                   std::atomic<bool>& stop_flag) {
+    timeval tv{1, 0};
+    setsockopt(listen_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int cli = -1;
+    while (!stop_flag.load() && g_running.load()) {
+        cli = accept(listen_fd, nullptr, nullptr);
+        if (cli >= 0) break;
+    }
+    close(listen_fd);
+    if (cli < 0) return;
+
+    std::printf("[VIDEO] iPhone connected to mirroring TCP stream (connID=%llu)\n",
+                static_cast<unsigned long long>(stream_conn_id));
+
+    airp::linux_port::DrmOutput drm;
+    if (!drm.open()) {
+        close(cli);
+        return;
+    }
+
+    uint8_t cat[48]{};
+    std::memcpy(cat, raw_ekey.data(), 16);
+    std::memcpy(cat + 16, ecdh_secret.data(), 32);
+    uint8_t eaes[64]{};
+    SHA512(cat, sizeof(cat), eaes);
+
+    auto derive = [&](const std::string& label, std::array<uint8_t, 16>& out) {
+        uint8_t d[64]{};
+        EVP_MD_CTX* m = EVP_MD_CTX_new();
+        EVP_DigestInit_ex(m, EVP_sha512(), nullptr);
+        EVP_DigestUpdate(m, label.data(), label.size());
+        EVP_DigestUpdate(m, eaes, 16);
+        EVP_DigestFinal_ex(m, d, nullptr);
+        EVP_MD_CTX_free(m);
+        std::memcpy(out.data(), d, 16);
+    };
+    std::array<uint8_t, 16> skey{}, siv{};
+    derive("AirPlayStreamKey" + std::to_string(stream_conn_id), skey);
+    derive("AirPlayStreamIV" + std::to_string(stream_conn_id), siv);
+
+    EVP_CIPHER_CTX* aes = EVP_CIPHER_CTX_new();
+    EVP_DecryptInit_ex(aes, EVP_aes_128_ctr(), nullptr, skey.data(), siv.data());
+
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
+    AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
+    if (ctx) {
+        ctx->thread_count = 4;
+        ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        if (avcodec_open2(ctx, codec, nullptr) < 0) {
+            avcodec_free_context(&ctx);
+        }
+    }
+    AVFrame* frame = av_frame_alloc();
+    AVPacket* pkt = av_packet_alloc();
+    SwsContext* sws = nullptr;
+    int last_w = 0, last_h = 0, last_fmt = -1;
+    int nalu_len_size = 4;
+    std::vector<uint8_t> sps_pps;
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> annexb;
+
+    uint8_t hdr[128];
+    while (!stop_flag.load() && g_running.load()) {
+        if (!recv_exact(cli, hdr, 128, stop_flag)) break;
+        uint32_t plen = 0;
+        std::memcpy(&plen, hdr, 4);
+        uint16_t ptype = 0;
+        std::memcpy(&ptype, hdr + 4, 2);
+        if (plen == 0 || plen > 8 * 1024 * 1024) break;
+
+        payload.resize(plen);
+        if (!recv_exact(cli, payload.data(), plen, stop_flag)) break;
+
+        if ((ptype & 0xFF) == 1) {
+            if (plen >= 7 && payload[0] == 1) {
+                nalu_len_size = (payload[4] & 0x03) + 1;
+                sps_pps.clear();
+                size_t pos = 5;
+                int nsps = payload[pos++] & 0x1F;
+                for (int i = 0; i < nsps && pos + 2 <= plen; ++i) {
+                    uint16_t l = static_cast<uint16_t>((payload[pos] << 8) | payload[pos + 1]);
+                    pos += 2;
+                    if (pos + l <= plen) {
+                        sps_pps.insert(sps_pps.end(), {0, 0, 0, 1});
+                        sps_pps.insert(sps_pps.end(), payload.begin() + pos, payload.begin() + pos + l);
+                        pos += l;
+                    }
+                }
+                if (pos < plen) {
+                    int npps = payload[pos++];
+                    for (int i = 0; i < npps && pos + 2 <= plen; ++i) {
+                        uint16_t l = static_cast<uint16_t>((payload[pos] << 8) | payload[pos + 1]);
+                        pos += 2;
+                        if (pos + l <= plen) {
+                            sps_pps.insert(sps_pps.end(), {0, 0, 0, 1});
+                            sps_pps.insert(sps_pps.end(), payload.begin() + pos, payload.begin() + pos + l);
+                            pos += l;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if ((ptype & 0xFF) != 0) continue;
+
+        int outl = 0;
+        EVP_DecryptUpdate(aes, payload.data(), &outl, payload.data(), static_cast<int>(plen));
+
+        annexb = sps_pps;
+        sps_pps.clear();
+        size_t pos = 0;
+        while (pos + static_cast<size_t>(nalu_len_size) <= plen) {
+            uint32_t nl = 0;
+            for (int i = 0; i < nalu_len_size; ++i) nl = (nl << 8) | payload[pos + i];
+            pos += static_cast<size_t>(nalu_len_size);
+            if (nl == 0 || pos + nl > plen) break;
+            annexb.insert(annexb.end(), {0, 0, 0, 1});
+            annexb.insert(annexb.end(), payload.begin() + pos, payload.begin() + pos + nl);
+            pos += nl;
+        }
+
+        if (ctx && pkt && frame && !annexb.empty()) {
+            pkt->data = annexb.data();
+            pkt->size = static_cast<int>(annexb.size());
+            if (avcodec_send_packet(ctx, pkt) >= 0) {
+                while (avcodec_receive_frame(ctx, frame) >= 0) {
+                    const uint32_t sw = drm.screen_width();
+                    const uint32_t sh = drm.screen_height();
+                    if (sw == 0 || sh == 0 || frame->width <= 0 || frame->height <= 0) continue;
+
+                    double scale = std::min(static_cast<double>(sw) / frame->width,
+                                            static_cast<double>(sh) / frame->height);
+                    int dw = static_cast<int>(frame->width * scale) & ~1;
+                    int dh = static_cast<int>(frame->height * scale) & ~1;
+                    int dx = (static_cast<int>(sw) - dw) / 2;
+                    int dy = (static_cast<int>(sh) - dh) / 2;
+
+                    if (!sws || last_w != frame->width || last_h != frame->height || last_fmt != frame->format) {
+                        if (sws) sws_freeContext(sws);
+                        sws = sws_getContext(frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
+                                             dw, dh, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                        last_w = frame->width;
+                        last_h = frame->height;
+                        last_fmt = frame->format;
+                    }
+                    if (sws) {
+                        uint32_t stride = 0;
+                        uint8_t* fb = drm.map_back_buffer(stride);
+                        if (fb) {
+                            std::memset(fb, 0, stride * sh);
+                            uint8_t* dst[1] = {fb + dy * stride + dx * 4};
+                            int dst_stride[1] = {static_cast<int>(stride)};
+                            sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dst, dst_stride);
+                            drm.present();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (sws) sws_freeContext(sws);
+    if (aes) EVP_CIPHER_CTX_free(aes);
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    if (ctx) avcodec_free_context(&ctx);
+    drm.close();
+    close(cli);
+    std::printf("[VIDEO] Mirroring stream ended\n");
 }
 
 void run_udp_audio(int data_fd, int ctrl_fd,
@@ -208,11 +413,14 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                    const std::vector<uint8_t>& info_bplist) {
     airp::protocol::PairVerifySession pv_sess;
     airp::protocol::FairPlayV3Session fp_sess;
+    std::array<uint8_t, 16> raw_ekey{};
     std::array<uint8_t, 16> aes_key{};
     std::array<uint8_t, 16> aes_iv{};
     bool has_crypto = false;
     std::atomic<bool> audio_stop{false};
     std::thread audio_thread;
+    std::atomic<bool> video_stop{false};
+    std::thread video_thread;
 
     std::string rx;
     char tmp[4096];
@@ -282,6 +490,7 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                                 std::memcpy(aes_iv.data(), ei_p, 16);
                                 std::array<uint8_t, 16> raw_key{};
                                 if (fp_sess.decrypt_ekey(ek72, raw_key)) {
+                                    raw_ekey = raw_key;
                                     uint8_t cat[48]{};
                                     std::memcpy(cat, raw_key.data(), 16);
                                     std::memcpy(cat + 16, pv_sess.shared_secret.data(), 32);
@@ -315,22 +524,50 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                     plist_dict_set_item(resp, "eventPort", plist_new_uint(0));
                     plist_dict_set_item(resp, "timingPort", plist_new_uint(tport));
                 } else {
-                    // SETUP #2: audio stream
-                    uint16_t dport = 0, cport = 0;
-                    int dfd = bind_udp_port(dport);
-                    int cfd = bind_udp_port(cport);
-                    if (dfd >= 0) {
-                        audio_stop.store(true);
-                        if (audio_thread.joinable()) audio_thread.join();
-                        audio_stop.store(false);
-                        audio_thread = std::thread(run_udp_audio, dfd, cfd, aes_key, aes_iv, has_crypto, std::ref(audio_stop));
-                    }
+                    // SETUP #2: audio (type 96) or video mirroring (type 110)
                     plist_t streams = plist_new_array();
-                    plist_t s = plist_new_dict();
-                    plist_dict_set_item(s, "type", plist_new_uint(96));
-                    plist_dict_set_item(s, "dataPort", plist_new_uint(dport));
-                    plist_dict_set_item(s, "controlPort", plist_new_uint(cport));
-                    plist_array_append_item(streams, s);
+                    uint32_t nstreams = plist_array_get_size(req_streams);
+                    for (uint32_t i = 0; i < nstreams; ++i) {
+                        plist_t item = plist_array_get_item(req_streams, i);
+                        plist_t tnode = item ? plist_dict_get_item(item, "type") : nullptr;
+                        uint64_t stype = 0;
+                        if (tnode) plist_get_uint_val(tnode, &stype);
+
+                        if (stype == 110) {
+                            uint64_t conn_id = 0;
+                            plist_t cnode = plist_dict_get_item(item, "streamConnectionID");
+                            if (cnode) plist_get_uint_val(cnode, &conn_id);
+                            uint16_t vport = 0;
+                            int vfd = bind_tcp_port(vport);
+                            if (vfd >= 0) {
+                                video_stop.store(true);
+                                if (video_thread.joinable()) video_thread.join();
+                                video_stop.store(false);
+                                video_thread = std::thread(run_tcp_video, vfd, raw_ekey,
+                                                           pv_sess.shared_secret, conn_id,
+                                                           std::ref(video_stop));
+                            }
+                            plist_t s = plist_new_dict();
+                            plist_dict_set_item(s, "type", plist_new_uint(110));
+                            plist_dict_set_item(s, "dataPort", plist_new_uint(vport));
+                            plist_array_append_item(streams, s);
+                        } else {
+                            uint16_t dport = 0, cport = 0;
+                            int dfd = bind_udp_port(dport);
+                            int cfd = bind_udp_port(cport);
+                            if (dfd >= 0) {
+                                audio_stop.store(true);
+                                if (audio_thread.joinable()) audio_thread.join();
+                                audio_stop.store(false);
+                                audio_thread = std::thread(run_udp_audio, dfd, cfd, aes_key, aes_iv, has_crypto, std::ref(audio_stop));
+                            }
+                            plist_t s = plist_new_dict();
+                            plist_dict_set_item(s, "type", plist_new_uint(96));
+                            plist_dict_set_item(s, "dataPort", plist_new_uint(dport));
+                            plist_dict_set_item(s, "controlPort", plist_new_uint(cport));
+                            plist_array_append_item(streams, s);
+                        }
+                    }
                     plist_dict_set_item(resp, "streams", streams);
                 }
 
@@ -357,6 +594,8 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
     }
     audio_stop.store(true);
     if (audio_thread.joinable()) audio_thread.join();
+    video_stop.store(true);
+    if (video_thread.joinable()) video_thread.join();
     close(client_fd);
 }
 } // namespace

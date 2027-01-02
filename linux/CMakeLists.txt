@@ -11,7 +11,8 @@ find_package(Threads REQUIRED)
 pkg_check_modules(AVAHI REQUIRED avahi-client)
 pkg_check_modules(ALSA REQUIRED alsa)
 pkg_check_modules(PLIST REQUIRED libplist-2.0)
-pkg_check_modules(FFMPEG REQUIRED libavcodec libavutil libswresample)
+pkg_check_modules(FFMPEG REQUIRED libavcodec libavutil libswresample libswscale)
+pkg_check_modules(DRM REQUIRED libdrm)
 
 add_library(playfair STATIC
     ../third_party/playfair/hand_garble.c
@@ -26,6 +27,7 @@ add_executable(airpwin-audio
     main_linux.cpp
     mdns_avahi.cpp
     audio_alsa.cpp
+    video_drm.cpp
     ../src/protocol/airplay_capabilities.cpp
     ../src/protocol/pairing.cpp
     ../src/protocol/fairplay_v3.cpp
@@ -39,6 +41,7 @@ target_include_directories(airpwin-audio PRIVATE
     ${ALSA_INCLUDE_DIRS}
     ${PLIST_INCLUDE_DIRS}
     ${FFMPEG_INCLUDE_DIRS}
+    ${DRM_INCLUDE_DIRS}
 )
 
 target_link_libraries(airpwin-audio PRIVATE
@@ -50,4 +53,5 @@ target_link_libraries(airpwin-audio PRIVATE
     ${ALSA_LIBRARIES}
     ${PLIST_LIBRARIES}
     ${FFMPEG_LIBRARIES}
+    ${DRM_LIBRARIES}
 )
