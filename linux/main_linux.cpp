@@ -147,7 +147,9 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
     AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
     if (ctx) {
         ctx->thread_count = 4;
+        ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        ctx->skip_loop_filter = AVDISCARD_NONREF;
         if (avcodec_open2(ctx, codec, nullptr) < 0) {
             avcodec_free_context(&ctx);
         }
@@ -248,18 +250,64 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
 
                     if (!sws || last_w != frame->width || last_h != frame->height || last_fmt != frame->format) {
                         if (sws) sws_freeContext(sws);
-                        sws = sws_getContext(frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
-                                             dw, dh, AV_PIX_FMT_BGRA, SWS_POINT, nullptr, nullptr, nullptr);
+                        sws = nullptr;
+                        if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P) {
+                            sws = sws_getContext(frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
+                                                 dw, dh, AV_PIX_FMT_BGRA, SWS_POINT, nullptr, nullptr, nullptr);
+                        }
                         last_w = frame->width;
                         last_h = frame->height;
                         last_fmt = frame->format;
                         rgb_tmp.resize(static_cast<size_t>(dw) * dh * 4);
                         drm.clear_both();
                     }
-                    if (sws) {
-                        uint8_t* tmp_dst[1] = {rgb_tmp.data()};
-                        int tmp_stride[1] = {dw * 4};
-                        sws_scale(sws, frame->data, frame->linesize, 0, frame->height, tmp_dst, tmp_stride);
+                    {
+                        if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+                            // Fast 4-thread integer YUV420P -> BGRA nearest-neighbor
+                            const uint8_t* Yp = frame->data[0];
+                            const uint8_t* Up = frame->data[1];
+                            const uint8_t* Vp = frame->data[2];
+                            const int ys = frame->linesize[0];
+                            const int us = frame->linesize[1];
+                            const int vs = frame->linesize[2];
+                            const int sw_src = frame->width;
+                            const int sh_src = frame->height;
+
+                            auto worker = [&](int y0, int y1) {
+                                for (int y = y0; y < y1; ++y) {
+                                    const int sy = (y * sh_src) / dh;
+                                    const uint8_t* yrow = Yp + sy * ys;
+                                    const uint8_t* urow = Up + (sy >> 1) * us;
+                                    const uint8_t* vrow = Vp + (sy >> 1) * vs;
+                                    uint32_t* dst_row = reinterpret_cast<uint32_t*>(rgb_tmp.data() + static_cast<size_t>(y) * dw * 4);
+                                    for (int x = 0; x < dw; ++x) {
+                                        const int sx = (x * sw_src) / dw;
+                                        const int c = static_cast<int>(yrow[sx]) - 16;
+                                        const int d = static_cast<int>(urow[sx >> 1]) - 128;
+                                        const int e = static_cast<int>(vrow[sx >> 1]) - 128;
+                                        int r = (298 * c + 409 * e + 128) >> 8;
+                                        int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+                                        int b = (298 * c + 516 * d + 128) >> 8;
+                                        r = r < 0 ? 0 : (r > 255 ? 255 : r);
+                                        g = g < 0 ? 0 : (g > 255 ? 255 : g);
+                                        b = b < 0 ? 0 : (b > 255 ? 255 : b);
+                                        dst_row[x] = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
+                                                     (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
+                                    }
+                                }
+                            };
+                            std::thread t_a(worker, 0, dh / 4);
+                            std::thread t_b(worker, dh / 4, dh / 2);
+                            std::thread t_c(worker, dh / 2, (3 * dh) / 4);
+                            worker((3 * dh) / 4, dh);
+                            t_a.join();
+                            t_b.join();
+                            t_c.join();
+                        } else if (sws) {
+                            uint8_t* tmp_dst[1] = {rgb_tmp.data()};
+                            int tmp_stride[1] = {dw * 4};
+                            sws_scale(sws, frame->data, frame->linesize, 0, frame->height, tmp_dst, tmp_stride);
+                        }
                         auto t2 = clk::now();
 
                         uint32_t stride = 0;
