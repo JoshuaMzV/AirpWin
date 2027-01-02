@@ -150,7 +150,7 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
         ctx->thread_type = FF_THREAD_SLICE;
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
         ctx->flags2 |= AV_CODEC_FLAG2_FAST;
-        ctx->skip_loop_filter = AVDISCARD_ALL;
+        ctx->skip_loop_filter = AVDISCARD_NONREF;
         if (avcodec_open2(ctx, codec, nullptr) < 0) {
             avcodec_free_context(&ctx);
         }

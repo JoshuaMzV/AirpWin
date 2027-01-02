@@ -37,6 +37,8 @@ private:
     uint32_t height_ = 0;
     Buffer bufs_[2]{};
     int front_ = 0;
+    bool flip_pending_ = false;
+    void wait_flip();
 };
 
 } // namespace airp::linux_port

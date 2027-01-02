@@ -158,13 +158,36 @@ void DrmOutput::close() {
     height_ = 0;
 }
 
+static void page_flip_handler(int /*fd*/, unsigned int /*frame*/,
+                              unsigned int /*sec*/, unsigned int /*usec*/,
+                              void* data) {
+    *static_cast<bool*>(data) = false;
+}
+
+void DrmOutput::wait_flip() {
+    if (fd_ < 0 || !flip_pending_) return;
+    drmEventContext ev{};
+    ev.version = 2;
+    ev.page_flip_handler = page_flip_handler;
+    pollfd pfd{fd_, POLLIN, 0};
+    while (flip_pending_) {
+        if (poll(&pfd, 1, 50) <= 0) {
+            flip_pending_ = false;
+            break;
+        }
+        drmHandleEvent(fd_, &ev);
+    }
+}
+
 uint8_t* DrmOutput::map_back_buffer(uint32_t& out_stride) {
+    wait_flip();
     int back = 1 - front_;
     out_stride = bufs_[back].pitch;
     return bufs_[back].map;
 }
 
 void DrmOutput::clear_both() {
+    wait_flip();
     for (int i = 0; i < 2; ++i) {
         if (bufs_[i].map && bufs_[i].size) {
             std::memset(bufs_[i].map, 0, bufs_[i].size);
@@ -172,26 +195,14 @@ void DrmOutput::clear_both() {
     }
 }
 
-static void page_flip_handler(int /*fd*/, unsigned int /*frame*/,
-                              unsigned int /*sec*/, unsigned int /*usec*/,
-                              void* data) {
-    *static_cast<bool*>(data) = false;
-}
-
 bool DrmOutput::present() {
     if (fd_ < 0) return false;
+    wait_flip();
     int back = 1 - front_;
-    bool waiting = true;
-    if (drmModePageFlip(fd_, crtc_id_, bufs_[back].fb_id, DRM_MODE_PAGE_FLIP_EVENT, &waiting) != 0) {
+    flip_pending_ = true;
+    if (drmModePageFlip(fd_, crtc_id_, bufs_[back].fb_id, DRM_MODE_PAGE_FLIP_EVENT, &flip_pending_) != 0) {
+        flip_pending_ = false;
         return false;
-    }
-    drmEventContext ev{};
-    ev.version = 2;
-    ev.page_flip_handler = page_flip_handler;
-    pollfd pfd{fd_, POLLIN, 0};
-    while (waiting) {
-        if (poll(&pfd, 1, 50) <= 0) break;
-        drmHandleEvent(fd_, &ev);
     }
     front_ = back;
     return true;
