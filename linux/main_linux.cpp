@@ -159,7 +159,10 @@ void run_udp_audio(int data_fd, int ctrl_fd,
         }
 
         uint16_t seq = static_cast<uint16_t>((buf[2] << 8) | buf[3]);
-        jitter[seq] = std::vector<uint8_t>(buf, buf + n);
+        if (primed && static_cast<int16_t>(seq - next_seq) < 0) {
+            continue; // Discard old or duplicate packet
+        }
+        jitter.emplace(seq, std::vector<uint8_t>(buf, buf + n));
 
         if (!primed) {
             if (jitter.size() < 12) continue;
@@ -174,8 +177,8 @@ void run_udp_audio(int data_fd, int ctrl_fd,
                 jitter.erase(it);
                 next_seq = static_cast<uint16_t>(next_seq + 1);
             } else if (jitter.size() > 24) {
-                // Skip lost packet if buffer grows too much
-                next_seq = jitter.begin()->first;
+                // Skip lost packet: advance to next available sequence
+                next_seq = static_cast<uint16_t>(next_seq + 1);
             } else {
                 break;
             }
