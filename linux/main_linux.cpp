@@ -153,8 +153,7 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/x-apple-binary-plist", info_bplist);
             } else if (hdr.rfind("POST /pair-setup", 0) == 0) {
                 std::vector<uint8_t> rsp;
-                std::string err;
-                pairing_ctx.handle_pair_setup(body, rsp, err);
+                pairing_ctx.handle_pair_setup(body, rsp);
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/octet-stream", rsp);
             } else if (hdr.rfind("POST /pair-verify", 0) == 0) {
                 std::vector<uint8_t> rsp;
@@ -229,9 +228,8 @@ int main(int argc, char* argv[]) {
 
     airp::net::DeviceIdentity id{};
     id.display_name = name;
-    id.mac_hex = "D8BBC16734A1";
     id.mac_colon = "D8:BB:C1:67:34:A1";
-    id.uuid = "d8bbc167-5a1b-4c2d-9e3f-d8bbc16734a1";
+    id.pi_uuid = "d8bbc167-5a1b-4c2d-9e3f-d8bbc16734a1";
     const auto info_bplist = airp::protocol::build_info_binary_plist(id, pairing_ctx.ed25519_public_key());
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
