@@ -12,8 +12,8 @@ public:
     bool publish(const std::string& name, uint16_t port, const std::string& mac_hex);
     void stop();
 
-private:
     struct Impl;
+private:
     Impl* impl_ = nullptr;
 };
 

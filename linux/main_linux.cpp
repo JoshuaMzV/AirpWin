@@ -117,9 +117,10 @@ void send_rtsp_response(int fd, int cseq, int code, const char* status,
     if (!body.empty()) send(fd, body.data(), body.size(), 0);
 }
 
-void handle_client(int client_fd, const std::string& name, const std::vector<uint8_t>& info_bplist) {
-    airp::protocol::PairingState pairing;
-    airp::protocol::FairPlayV3 fairplay;
+void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_ctx,
+                   const std::vector<uint8_t>& info_bplist) {
+    airp::protocol::PairVerifySession pv_sess;
+    airp::protocol::FairPlayV3Session fp_sess;
     std::atomic<bool> audio_stop{false};
     std::thread audio_thread;
 
@@ -151,13 +152,19 @@ void handle_client(int client_fd, const std::string& name, const std::vector<uin
             if (hdr.rfind("GET /info", 0) == 0) {
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/x-apple-binary-plist", info_bplist);
             } else if (hdr.rfind("POST /pair-setup", 0) == 0) {
-                auto rsp = pairing.handle_pair_setup(body);
+                std::vector<uint8_t> rsp;
+                std::string err;
+                pairing_ctx.handle_pair_setup(body, rsp, err);
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/octet-stream", rsp);
             } else if (hdr.rfind("POST /pair-verify", 0) == 0) {
-                auto rsp = pairing.handle_pair_verify(body);
+                std::vector<uint8_t> rsp;
+                std::string err;
+                pairing_ctx.handle_pair_verify(pv_sess, body, rsp, err);
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/octet-stream", rsp);
             } else if (hdr.rfind("POST /fp-setup", 0) == 0) {
-                auto rsp = fairplay.handle_fp_setup(body);
+                std::vector<uint8_t> rsp;
+                std::string err;
+                fp_sess.handle_fp_setup(body, rsp, err);
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/octet-stream", rsp);
             } else if (hdr.rfind("SETUP", 0) == 0) {
                 uint16_t dport = 0, cport = 0;
@@ -194,7 +201,6 @@ void handle_client(int client_fd, const std::string& name, const std::vector<uin
     audio_stop.store(true);
     if (audio_thread.joinable()) audio_thread.join();
     close(client_fd);
-    (void)name;
 }
 } // namespace
 
@@ -215,7 +221,18 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    const auto info_bplist = airp::protocol::build_info_bplist(name, "D8:BB:C1:67:34:A1");
+    airp::protocol::PairingContext pairing_ctx;
+    if (!pairing_ctx.init()) {
+        std::fprintf(stderr, "Failed to init PairingContext\n");
+        return 1;
+    }
+
+    airp::net::DeviceIdentity id{};
+    id.display_name = name;
+    id.mac_hex = "D8BBC16734A1";
+    id.mac_colon = "D8:BB:C1:67:34:A1";
+    id.uuid = "d8bbc167-5a1b-4c2d-9e3f-d8bbc16734a1";
+    const auto info_bplist = airp::protocol::build_info_binary_plist(id, pairing_ctx.ed25519_public_key());
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
@@ -233,7 +250,7 @@ int main(int argc, char* argv[]) {
     while (g_running.load()) {
         int cfd = accept(srv, nullptr, nullptr);
         if (cfd >= 0) {
-            std::thread(handle_client, cfd, name, info_bplist).detach();
+            std::thread(handle_client, cfd, std::cref(pairing_ctx), std::cref(info_bplist)).detach();
         }
     }
 
