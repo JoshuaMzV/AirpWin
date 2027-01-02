@@ -149,7 +149,8 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
         ctx->thread_count = 4;
         ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-        ctx->skip_loop_filter = AVDISCARD_NONREF;
+        ctx->flags2 |= AV_CODEC_FLAG2_FAST;
+        ctx->skip_loop_filter = AVDISCARD_ALL;
         if (avcodec_open2(ctx, codec, nullptr) < 0) {
             avcodec_free_context(&ctx);
         }
@@ -159,6 +160,7 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
     SwsContext* sws = nullptr;
     int last_w = 0, last_h = 0, last_fmt = -1;
     std::vector<uint8_t> rgb_tmp;
+    std::vector<int> sx_tab, sy_tab;
     int nalu_len_size = 4;
     std::vector<uint8_t> sps_pps;
     std::vector<uint8_t> payload;
@@ -259,6 +261,10 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
                         last_h = frame->height;
                         last_fmt = frame->format;
                         rgb_tmp.resize(static_cast<size_t>(dw) * dh * 4);
+                        sx_tab.resize(dw);
+                        for (int x = 0; x < dw; ++x) sx_tab[x] = (x * frame->width) / dw;
+                        sy_tab.resize(dh);
+                        for (int y = 0; y < dh; ++y) sy_tab[y] = (y * frame->height) / dh;
                         drm.clear_both();
                     }
                     {
@@ -275,13 +281,13 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
 
                             auto worker = [&](int y0, int y1) {
                                 for (int y = y0; y < y1; ++y) {
-                                    const int sy = (y * sh_src) / dh;
+                                    const int sy = sy_tab[y];
                                     const uint8_t* yrow = Yp + sy * ys;
                                     const uint8_t* urow = Up + (sy >> 1) * us;
                                     const uint8_t* vrow = Vp + (sy >> 1) * vs;
                                     uint32_t* dst_row = reinterpret_cast<uint32_t*>(rgb_tmp.data() + static_cast<size_t>(y) * dw * 4);
                                     for (int x = 0; x < dw; ++x) {
-                                        const int sx = (x * sw_src) / dw;
+                                        const int sx = sx_tab[x];
                                         const int c = static_cast<int>(yrow[sx]) - 16;
                                         const int d = static_cast<int>(urow[sx >> 1]) - 128;
                                         const int e = static_cast<int>(vrow[sx >> 1]) - 128;

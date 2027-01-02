@@ -3,6 +3,9 @@ project(AirpWinLinux LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm")
+    add_compile_options(-O3 -mcpu=cortex-a7 -mfpu=neon-vfpv4)
+endif()
 
 find_package(PkgConfig REQUIRED)
 find_package(OpenSSL REQUIRED)
