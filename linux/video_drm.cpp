@@ -180,32 +180,18 @@ void DrmOutput::wait_flip() {
 }
 
 uint8_t* DrmOutput::map_back_buffer(uint32_t& out_stride) {
-    wait_flip();
-    int back = 1 - front_;
-    out_stride = bufs_[back].pitch;
-    return bufs_[back].map;
+    out_stride = bufs_[0].pitch;
+    return bufs_[0].map;
 }
 
 void DrmOutput::clear_both() {
-    wait_flip();
-    for (int i = 0; i < 2; ++i) {
-        if (bufs_[i].map && bufs_[i].size) {
-            std::memset(bufs_[i].map, 0, bufs_[i].size);
-        }
+    if (bufs_[0].map && bufs_[0].size) {
+        std::memset(bufs_[0].map, 0, bufs_[0].size);
     }
 }
 
 bool DrmOutput::present() {
-    if (fd_ < 0) return false;
-    wait_flip();
-    int back = 1 - front_;
-    flip_pending_ = true;
-    if (drmModePageFlip(fd_, crtc_id_, bufs_[back].fb_id, DRM_MODE_PAGE_FLIP_EVENT, &flip_pending_) != 0) {
-        flip_pending_ = false;
-        return false;
-    }
-    front_ = back;
-    return true;
+    return fd_ >= 0;
 }
 
 } // namespace airp::linux_port
