@@ -189,7 +189,7 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
             } else if (hdr.rfind("SETUP", 0) == 0) {
                 plist_t req_pl = nullptr;
                 if (!body.empty()) {
-                    plist_from_memory(reinterpret_cast<const char*>(body.data()), static_cast<uint32_t>(body.size()), &req_pl);
+                    plist_from_memory(reinterpret_cast<const char*>(body.data()), static_cast<uint32_t>(body.size()), &req_pl, nullptr);
                 }
                 plist_t req_streams = req_pl ? plist_dict_get_item(req_pl, "streams") : nullptr;
                 plist_t resp = plist_new_dict();
