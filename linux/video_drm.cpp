@@ -163,11 +163,20 @@ uint8_t* DrmOutput::map_back_buffer(uint32_t& out_stride) {
     return bufs_[back].map;
 }
 
+void DrmOutput::clear_both() {
+    for (int i = 0; i < 2; ++i) {
+        if (bufs_[i].map && bufs_[i].size) {
+            std::memset(bufs_[i].map, 0, bufs_[i].size);
+        }
+    }
+}
+
 void DrmOutput::present() {
     if (fd_ < 0) return;
     int back = 1 - front_;
-    drmModePageFlip(fd_, crtc_id_, bufs_[back].fb_id, 0, nullptr);
-    front_ = back;
+    if (drmModePageFlip(fd_, crtc_id_, bufs_[back].fb_id, 0, nullptr) == 0) {
+        front_ = back;
+    }
 }
 
 } // namespace airp::linux_port

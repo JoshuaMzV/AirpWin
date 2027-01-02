@@ -155,6 +155,7 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
     AVPacket* pkt = av_packet_alloc();
     SwsContext* sws = nullptr;
     int last_w = 0, last_h = 0, last_fmt = -1;
+    std::vector<uint8_t> rgb_tmp;
     int nalu_len_size = 4;
     std::vector<uint8_t> sps_pps;
     std::vector<uint8_t> payload;
@@ -240,19 +241,26 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
                     if (!sws || last_w != frame->width || last_h != frame->height || last_fmt != frame->format) {
                         if (sws) sws_freeContext(sws);
                         sws = sws_getContext(frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
-                                             dw, dh, AV_PIX_FMT_BGRA, SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                                             dw, dh, AV_PIX_FMT_BGRA, SWS_POINT, nullptr, nullptr, nullptr);
                         last_w = frame->width;
                         last_h = frame->height;
                         last_fmt = frame->format;
+                        rgb_tmp.resize(static_cast<size_t>(dw) * dh * 4);
+                        drm.clear_both();
                     }
                     if (sws) {
+                        uint8_t* tmp_dst[1] = {rgb_tmp.data()};
+                        int tmp_stride[1] = {dw * 4};
+                        sws_scale(sws, frame->data, frame->linesize, 0, frame->height, tmp_dst, tmp_stride);
+
                         uint32_t stride = 0;
                         uint8_t* fb = drm.map_back_buffer(stride);
                         if (fb) {
-                            std::memset(fb, 0, stride * sh);
-                            uint8_t* dst[1] = {fb + dy * stride + dx * 4};
-                            int dst_stride[1] = {static_cast<int>(stride)};
-                            sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dst, dst_stride);
+                            const size_t row_bytes = static_cast<size_t>(dw) * 4;
+                            for (int y = 0; y < dh; ++y) {
+                                std::memcpy(fb + (dy + y) * stride + dx * 4,
+                                            rgb_tmp.data() + y * row_bytes, row_bytes);
+                            }
                             drm.present();
                         }
                     }

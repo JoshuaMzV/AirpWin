@@ -18,6 +18,7 @@ public:
     uint32_t screen_width() const { return width_; }
     uint32_t screen_height() const { return height_; }
     uint8_t* map_back_buffer(uint32_t& out_stride);
+    void clear_both();
     void present();
 
     struct Buffer {
