@@ -269,6 +269,8 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                     int dfd = bind_udp_port(dport);
                     int cfd = bind_udp_port(cport);
                     if (dfd >= 0) {
+                        audio_stop.store(true);
+                        if (audio_thread.joinable()) audio_thread.join();
                         audio_stop.store(false);
                         audio_thread = std::thread(run_udp_audio, dfd, cfd, aes_key, aes_iv, has_crypto, std::ref(audio_stop));
                     }
