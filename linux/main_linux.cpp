@@ -26,6 +26,7 @@ extern "C" {
 #include <cstring>
 #include <string>
 #include <thread>
+#include <map>
 #include <vector>
 
 namespace airp::log {
