@@ -26,7 +26,7 @@ bool AlsaOutput::open(unsigned int sample_rate, unsigned int channels) {
                              channels,
                              sample_rate,
                              1,
-                             100000); // 100 ms latency
+                             300000); // 300 ms latency for Wi-Fi jitter
     if (err < 0) {
         std::fprintf(stderr, "[ALSA] snd_pcm_set_params failed: %s\n", snd_strerror(err));
         snd_pcm_close(pcm);

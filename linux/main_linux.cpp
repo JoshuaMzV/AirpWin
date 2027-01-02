@@ -104,18 +104,14 @@ void run_udp_audio(int data_fd, int ctrl_fd,
     uint8_t dec[4096];
     std::vector<int16_t> pcm_out(4096 * 2);
     bool first_pkt = true;
+    std::map<uint16_t, std::vector<uint8_t>> jitter;
+    bool primed = false;
+    uint16_t next_seq = 0;
 
-    while (!stop_flag.load() && g_running.load()) {
-        ssize_t n = recvfrom(data_fd, buf, sizeof(buf), 0, nullptr, nullptr);
-        if (n <= 12) continue;
-
-        if (first_pkt) {
-            first_pkt = false;
-            std::printf("[AUDIO] First RTP audio packet (%zd bytes, crypto=%d)\n", n, has_crypto ? 1 : 0);
-        }
-
-        const uint8_t* payload = buf + 12;
-        int plen = static_cast<int>(n - 12);
+    auto decode_and_play = [&](const uint8_t* raw, int raw_len) {
+        if (raw_len <= 12) return;
+        const uint8_t* payload = raw + 12;
+        int plen = raw_len - 12;
         if (has_crypto && evp && plen >= 16) {
             const int blocks = (plen / 16) * 16;
             int outl = 0;
@@ -127,8 +123,6 @@ void run_udp_audio(int data_fd, int ctrl_fd,
             }
             payload = dec;
         }
-
-        // RTP header is 12 bytes; payload follows
         if (ctx && pkt && frame) {
             pkt->data = const_cast<uint8_t*>(payload);
             pkt->size = plen;
@@ -150,6 +144,39 @@ void run_udp_audio(int data_fd, int ctrl_fd,
                         }
                     }
                 }
+            }
+        }
+    };
+
+    while (!stop_flag.load() && g_running.load()) {
+        ssize_t n = recvfrom(data_fd, buf, sizeof(buf), 0, nullptr, nullptr);
+        if (n <= 12) continue;
+
+        if (first_pkt) {
+            first_pkt = false;
+            std::printf("[AUDIO] First RTP audio packet (%zd bytes, crypto=%d)\n", n, has_crypto ? 1 : 0);
+        }
+
+        uint16_t seq = static_cast<uint16_t>((buf[2] << 8) | buf[3]);
+        jitter[seq] = std::vector<uint8_t>(buf, buf + n);
+
+        if (!primed) {
+            if (jitter.size() < 12) continue;
+            primed = true;
+            next_seq = jitter.begin()->first;
+        }
+
+        while (true) {
+            auto it = jitter.find(next_seq);
+            if (it != jitter.end()) {
+                decode_and_play(it->second.data(), static_cast<int>(it->second.size()));
+                jitter.erase(it);
+                next_seq = static_cast<uint16_t>(next_seq + 1);
+            } else if (jitter.size() > 24) {
+                // Skip lost packet if buffer grows too much
+                next_seq = jitter.begin()->first;
+            } else {
+                break;
             }
         }
     }
