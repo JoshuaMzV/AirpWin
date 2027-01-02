@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <openssl/evp.h>
+#include <openssl/sha.h>
 #include <plist/plist.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -78,8 +79,16 @@ void run_udp_audio(int data_fd, int ctrl_fd,
 
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
     AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
-    if (ctx && avcodec_open2(ctx, codec, nullptr) < 0) {
-        avcodec_free_context(&ctx);
+    if (ctx) {
+        static const uint8_t kAacEldExtradata[4] = {0xF8, 0xE8, 0x50, 0x00};
+        ctx->extradata = static_cast<uint8_t*>(av_mallocz(4 + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (ctx->extradata) {
+            std::memcpy(ctx->extradata, kAacEldExtradata, 4);
+            ctx->extradata_size = 4;
+        }
+        if (avcodec_open2(ctx, codec, nullptr) < 0) {
+            avcodec_free_context(&ctx);
+        }
     }
     AVFrame* frame = av_frame_alloc();
     AVPacket* pkt = av_packet_alloc();
@@ -238,7 +247,16 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                                 std::array<uint8_t, 72> ek72{};
                                 std::memcpy(ek72.data(), ek_p, 72);
                                 std::memcpy(aes_iv.data(), ei_p, 16);
-                                has_crypto = fp_sess.decrypt_ekey(ek72, aes_key);
+                                std::array<uint8_t, 16> raw_key{};
+                                if (fp_sess.decrypt_ekey(ek72, raw_key)) {
+                                    uint8_t cat[48]{};
+                                    std::memcpy(cat, raw_key.data(), 16);
+                                    std::memcpy(cat + 16, pv_sess.shared_secret.data(), 32);
+                                    uint8_t digest[64]{};
+                                    SHA512(cat, sizeof(cat), digest);
+                                    std::memcpy(aes_key.data(), digest, 16);
+                                    has_crypto = true;
+                                }
                             }
                         }
                     }
