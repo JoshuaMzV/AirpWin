@@ -1,0 +1,243 @@
+#include "audio_alsa.hpp"
+#include "mdns_avahi.hpp"
+#include "protocol/airplay_capabilities.hpp"
+#include "protocol/fairplay_v3.hpp"
+#include "protocol/pairing.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <plist/plist.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/opt.h>
+#include <libswresample/swresample.h>
+}
+
+#include <atomic>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+std::atomic<bool> g_running{true};
+void sig_handler(int) { g_running.store(false); }
+
+int bind_udp_port(uint16_t& port_out) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port_out);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        close(fd);
+        return -1;
+    }
+    socklen_t len = sizeof(addr);
+    getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
+    port_out = ntohs(addr.sin_port);
+    return fd;
+}
+
+void run_udp_audio(int data_fd, int ctrl_fd, std::atomic<bool>& stop_flag) {
+    airp::linux_port::AlsaOutput alsa;
+    if (!alsa.open(44100, 2)) {
+        close(data_fd);
+        if (ctrl_fd >= 0) close(ctrl_fd);
+        return;
+    }
+
+    const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
+    if (ctx && avcodec_open2(ctx, codec, nullptr) < 0) {
+        avcodec_free_context(&ctx);
+    }
+    AVFrame* frame = av_frame_alloc();
+    AVPacket* pkt = av_packet_alloc();
+    SwrContext* swr = nullptr;
+
+    timeval tv{0, 200000};
+    setsockopt(data_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    uint8_t buf[4096];
+    std::vector<int16_t> pcm_out(4096 * 2);
+
+    while (!stop_flag.load() && g_running.load()) {
+        ssize_t n = recvfrom(data_fd, buf, sizeof(buf), 0, nullptr, nullptr);
+        if (n <= 12) continue;
+
+        // RTP header is 12 bytes; payload follows
+        if (ctx && pkt && frame) {
+            pkt->data = buf + 12;
+            pkt->size = static_cast<int>(n - 12);
+            if (avcodec_send_packet(ctx, pkt) >= 0) {
+                while (avcodec_receive_frame(ctx, frame) >= 0) {
+                    if (!swr) {
+                        AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
+                        swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16, 44100,
+                                            &frame->ch_layout, static_cast<AVSampleFormat>(frame->format),
+                                            frame->sample_rate, 0, nullptr);
+                        if (swr) swr_init(swr);
+                    }
+                    if (swr) {
+                        uint8_t* out_ptr[1] = {reinterpret_cast<uint8_t*>(pcm_out.data())};
+                        int converted = swr_convert(swr, out_ptr, static_cast<int>(pcm_out.size() / 2),
+                                                    const_cast<const uint8_t**>(frame->data), frame->nb_samples);
+                        if (converted > 0) {
+                            alsa.write_s16(pcm_out.data(), static_cast<size_t>(converted));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (swr) swr_free(&swr);
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    if (ctx) avcodec_free_context(&ctx);
+    close(data_fd);
+    if (ctrl_fd >= 0) close(ctrl_fd);
+}
+
+void send_rtsp_response(int fd, int cseq, int code, const char* status,
+                        const std::string& content_type, const std::vector<uint8_t>& body) {
+    std::string hdr = "RTSP/1.0 " + std::to_string(code) + " " + status + "\r\n";
+    hdr += "CSeq: " + std::to_string(cseq) + "\r\n";
+    if (!content_type.empty()) hdr += "Content-Type: " + content_type + "\r\n";
+    hdr += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
+    send(fd, hdr.data(), hdr.size(), 0);
+    if (!body.empty()) send(fd, body.data(), body.size(), 0);
+}
+
+void handle_client(int client_fd, const std::string& name, const std::vector<uint8_t>& info_bplist) {
+    airp::protocol::PairingState pairing;
+    airp::protocol::FairPlayV3 fairplay;
+    std::atomic<bool> audio_stop{false};
+    std::thread audio_thread;
+
+    std::string rx;
+    char tmp[4096];
+    while (g_running.load()) {
+        ssize_t n = recv(client_fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) break;
+        rx.append(tmp, static_cast<size_t>(n));
+
+        while (true) {
+            size_t hdr_end = rx.find("\r\n\r\n");
+            if (hdr_end == std::string::npos) break;
+
+            std::string hdr = rx.substr(0, hdr_end);
+            size_t cl = 0;
+            int cseq = 0;
+            if (auto p = hdr.find("Content-Length:"); p != std::string::npos) {
+                cl = static_cast<size_t>(std::strtoul(hdr.c_str() + p + 15, nullptr, 10));
+            }
+            if (auto p = hdr.find("CSeq:"); p != std::string::npos) {
+                cseq = std::atoi(hdr.c_str() + p + 5);
+            }
+            if (rx.size() < hdr_end + 4 + cl) break;
+
+            std::vector<uint8_t> body(rx.begin() + hdr_end + 4, rx.begin() + hdr_end + 4 + cl);
+            rx.erase(0, hdr_end + 4 + cl);
+
+            if (hdr.rfind("GET /info", 0) == 0) {
+                send_rtsp_response(client_fd, cseq, 200, "OK", "application/x-apple-binary-plist", info_bplist);
+            } else if (hdr.rfind("POST /pair-setup", 0) == 0) {
+                auto rsp = pairing.handle_pair_setup(body);
+                send_rtsp_response(client_fd, cseq, 200, "OK", "application/octet-stream", rsp);
+            } else if (hdr.rfind("POST /pair-verify", 0) == 0) {
+                auto rsp = pairing.handle_pair_verify(body);
+                send_rtsp_response(client_fd, cseq, 200, "OK", "application/octet-stream", rsp);
+            } else if (hdr.rfind("POST /fp-setup", 0) == 0) {
+                auto rsp = fairplay.handle_fp_setup(body);
+                send_rtsp_response(client_fd, cseq, 200, "OK", "application/octet-stream", rsp);
+            } else if (hdr.rfind("SETUP", 0) == 0) {
+                uint16_t dport = 0, cport = 0;
+                int dfd = bind_udp_port(dport);
+                int cfd = bind_udp_port(cport);
+                if (dfd >= 0) {
+                    audio_stop.store(false);
+                    audio_thread = std::thread(run_udp_audio, dfd, cfd, std::ref(audio_stop));
+                }
+                plist_t resp = plist_new_dict();
+                plist_t streams = plist_new_array();
+                plist_t s = plist_new_dict();
+                plist_dict_set_item(s, "type", plist_new_uint(96));
+                plist_dict_set_item(s, "dataPort", plist_new_uint(dport));
+                plist_dict_set_item(s, "controlPort", plist_new_uint(cport));
+                plist_array_append_item(streams, s);
+                plist_dict_set_item(resp, "streams", streams);
+                char* bin = nullptr;
+                uint32_t blen = 0;
+                plist_to_bin(resp, &bin, &blen);
+                std::vector<uint8_t> out(reinterpret_cast<uint8_t*>(bin), reinterpret_cast<uint8_t*>(bin) + blen);
+                plist_mem_free(bin);
+                plist_free(resp);
+                send_rtsp_response(client_fd, cseq, 200, "OK", "application/x-apple-binary-plist", out);
+            } else if (hdr.rfind("TEARDOWN", 0) == 0) {
+                audio_stop.store(true);
+                send_rtsp_response(client_fd, cseq, 200, "OK", "", {});
+                break;
+            } else {
+                send_rtsp_response(client_fd, cseq, 200, "OK", "", {});
+            }
+        }
+    }
+    audio_stop.store(true);
+    if (audio_thread.joinable()) audio_thread.join();
+    close(client_fd);
+    (void)name;
+}
+} // namespace
+
+int main(int argc, char* argv[]) {
+    std::signal(SIGINT, sig_handler);
+    std::signal(SIGTERM, sig_handler);
+
+    std::string name = "AirpWin-Box";
+    uint16_t port = 7000;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--name" && i + 1 < argc) name = argv[++i];
+        if (std::string(argv[i]) == "--port" && i + 1 < argc) port = static_cast<uint16_t>(std::atoi(argv[++i]));
+    }
+
+    airp::linux_port::MdnsAvahi mdns;
+    if (!mdns.publish(name, port, "D8BBC16734A1")) {
+        std::fprintf(stderr, "Failed to publish mDNS via Avahi\n");
+        return 1;
+    }
+
+    const auto info_bplist = airp::protocol::build_info_bplist(name, "D8:BB:C1:67:34:A1");
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port);
+    if (bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(srv, 8) < 0) {
+        std::perror("bind/listen");
+        return 1;
+    }
+
+    std::printf("[READY] %s listening on port %u (armhf Linux AirPlay Audio)\n", name.c_str(), port);
+    while (g_running.load()) {
+        int cfd = accept(srv, nullptr, nullptr);
+        if (cfd >= 0) {
+            std::thread(handle_client, cfd, name, info_bplist).detach();
+        }
+    }
+
+    close(srv);
+    mdns.stop();
+    return 0;
+}
