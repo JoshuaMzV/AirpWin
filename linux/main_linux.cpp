@@ -158,6 +158,10 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
             std::vector<uint8_t> body(rx.begin() + hdr_end + 4, rx.begin() + hdr_end + 4 + cl);
             rx.erase(0, hdr_end + 4 + cl);
 
+            const auto eol = hdr.find("\r\n");
+            const std::string req_line = (eol == std::string::npos) ? hdr : hdr.substr(0, eol);
+            std::printf("[RTSP] %s (body=%zuB)\n", req_line.c_str(), body.size());
+
             if (hdr.rfind("GET /info", 0) == 0) {
                 send_rtsp_response(client_fd, cseq, 200, "OK", "application/x-apple-binary-plist", info_bplist);
             } else if (hdr.rfind("POST /pair-setup", 0) == 0) {
@@ -213,6 +217,7 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
 } // namespace
 
 int main(int argc, char* argv[]) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     std::signal(SIGINT, sig_handler);
     std::signal(SIGTERM, sig_handler);
 
