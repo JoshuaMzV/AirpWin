@@ -7,6 +7,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <openssl/evp.h>
 #include <plist/plist.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -63,7 +64,11 @@ int bind_udp_port(uint16_t& port_out) {
     return fd;
 }
 
-void run_udp_audio(int data_fd, int ctrl_fd, std::atomic<bool>& stop_flag) {
+void run_udp_audio(int data_fd, int ctrl_fd,
+                   std::array<uint8_t, 16> aes_key,
+                   std::array<uint8_t, 16> aes_iv,
+                   bool has_crypto,
+                   std::atomic<bool>& stop_flag) {
     airp::linux_port::AlsaOutput alsa;
     if (!alsa.open(44100, 2)) {
         close(data_fd);
@@ -79,21 +84,43 @@ void run_udp_audio(int data_fd, int ctrl_fd, std::atomic<bool>& stop_flag) {
     AVFrame* frame = av_frame_alloc();
     AVPacket* pkt = av_packet_alloc();
     SwrContext* swr = nullptr;
+    EVP_CIPHER_CTX* evp = EVP_CIPHER_CTX_new();
 
     timeval tv{0, 200000};
     setsockopt(data_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     uint8_t buf[4096];
+    uint8_t dec[4096];
     std::vector<int16_t> pcm_out(4096 * 2);
+    bool first_pkt = true;
 
     while (!stop_flag.load() && g_running.load()) {
         ssize_t n = recvfrom(data_fd, buf, sizeof(buf), 0, nullptr, nullptr);
         if (n <= 12) continue;
 
+        if (first_pkt) {
+            first_pkt = false;
+            std::printf("[AUDIO] First RTP audio packet (%zd bytes, crypto=%d)\n", n, has_crypto ? 1 : 0);
+        }
+
+        const uint8_t* payload = buf + 12;
+        int plen = static_cast<int>(n - 12);
+        if (has_crypto && evp && plen >= 16) {
+            const int blocks = (plen / 16) * 16;
+            int outl = 0;
+            EVP_DecryptInit_ex(evp, EVP_aes_128_cbc(), nullptr, aes_key.data(), aes_iv.data());
+            EVP_CIPHER_CTX_set_padding(evp, 0);
+            EVP_DecryptUpdate(evp, dec, &outl, payload, blocks);
+            if (plen > blocks) {
+                std::memcpy(dec + blocks, payload + blocks, static_cast<size_t>(plen - blocks));
+            }
+            payload = dec;
+        }
+
         // RTP header is 12 bytes; payload follows
         if (ctx && pkt && frame) {
-            pkt->data = buf + 12;
-            pkt->size = static_cast<int>(n - 12);
+            pkt->data = const_cast<uint8_t*>(payload);
+            pkt->size = plen;
             if (avcodec_send_packet(ctx, pkt) >= 0) {
                 while (avcodec_receive_frame(ctx, frame) >= 0) {
                     if (!swr) {
@@ -116,6 +143,7 @@ void run_udp_audio(int data_fd, int ctrl_fd, std::atomic<bool>& stop_flag) {
         }
     }
 
+    if (evp) EVP_CIPHER_CTX_free(evp);
     if (swr) swr_free(&swr);
     av_packet_free(&pkt);
     av_frame_free(&frame);
@@ -138,6 +166,9 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                    const std::vector<uint8_t>& info_bplist) {
     airp::protocol::PairVerifySession pv_sess;
     airp::protocol::FairPlayV3Session fp_sess;
+    std::array<uint8_t, 16> aes_key{};
+    std::array<uint8_t, 16> aes_iv{};
+    bool has_crypto = false;
     std::atomic<bool> audio_stop{false};
     std::thread audio_thread;
 
@@ -195,7 +226,23 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                 plist_t resp = plist_new_dict();
 
                 if (!req_streams) {
-                    // SETUP #1: session / timing / eventPort
+                    // SETUP #1: session / timing / eventPort / ekey / eiv
+                    if (req_pl) {
+                        plist_t ek = plist_dict_get_item(req_pl, "ekey");
+                        plist_t ei = plist_dict_get_item(req_pl, "eiv");
+                        if (ek && plist_get_node_type(ek) == PLIST_DATA && ei && plist_get_node_type(ei) == PLIST_DATA) {
+                            const char* ek_p = nullptr; uint64_t ek_l = 0;
+                            const char* ei_p = nullptr; uint64_t ei_l = 0;
+                            plist_get_data_ptr(ek, &ek_p, &ek_l);
+                            plist_get_data_ptr(ei, &ei_p, &ei_l);
+                            if (ek_p && ek_l == 72 && ei_p && ei_l == 16) {
+                                std::array<uint8_t, 72> ek72{};
+                                std::memcpy(ek72.data(), ek_p, 72);
+                                std::memcpy(aes_iv.data(), ei_p, 16);
+                                has_crypto = fp_sess.decrypt_ekey(ek72, aes_key);
+                            }
+                        }
+                    }
                     uint16_t tport = 0;
                     int tfd = bind_udp_port(tport);
                     if (tfd >= 0) {
@@ -224,7 +271,7 @@ void handle_client(int client_fd, const airp::protocol::PairingContext& pairing_
                     int cfd = bind_udp_port(cport);
                     if (dfd >= 0) {
                         audio_stop.store(false);
-                        audio_thread = std::thread(run_udp_audio, dfd, cfd, std::ref(audio_stop));
+                        audio_thread = std::thread(run_udp_audio, dfd, cfd, aes_key, aes_iv, has_crypto, std::ref(audio_stop));
                     }
                     plist_t streams = plist_new_array();
                     plist_t s = plist_new_dict();
