@@ -147,7 +147,7 @@ void run_tcp_video(int listen_fd, std::array<uint8_t, 16> raw_ekey,
     AVCodecContext* ctx = codec ? avcodec_alloc_context3(codec) : nullptr;
     if (ctx) {
         ctx->thread_count = 4;
-        ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        ctx->thread_type = FF_THREAD_SLICE;
         ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
         ctx->flags2 |= AV_CODEC_FLAG2_FAST;
         ctx->skip_loop_filter = AVDISCARD_ALL;

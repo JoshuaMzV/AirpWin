@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -171,14 +172,29 @@ void DrmOutput::clear_both() {
     }
 }
 
+static void page_flip_handler(int /*fd*/, unsigned int /*frame*/,
+                              unsigned int /*sec*/, unsigned int /*usec*/,
+                              void* data) {
+    *static_cast<bool*>(data) = false;
+}
+
 bool DrmOutput::present() {
     if (fd_ < 0) return false;
     int back = 1 - front_;
-    if (drmModePageFlip(fd_, crtc_id_, bufs_[back].fb_id, 0, nullptr) == 0) {
-        front_ = back;
-        return true;
+    bool waiting = true;
+    if (drmModePageFlip(fd_, crtc_id_, bufs_[back].fb_id, DRM_MODE_PAGE_FLIP_EVENT, &waiting) != 0) {
+        return false;
     }
-    return false;
+    drmEventContext ev{};
+    ev.version = 2;
+    ev.page_flip_handler = page_flip_handler;
+    pollfd pfd{fd_, POLLIN, 0};
+    while (waiting) {
+        if (poll(&pfd, 1, 50) <= 0) break;
+        drmHandleEvent(fd_, &ev);
+    }
+    front_ = back;
+    return true;
 }
 
 } // namespace airp::linux_port
